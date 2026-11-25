@@ -570,7 +570,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 event!(
                     Level::DEBUG,
                     chunk_idx,
-                    "from with    context: {}",
+                    "from with context: {}",
                     self.whisper
                         .tokenizer
                         .decode(&with_context.tokens[..join_point.offset_in_with_context])
@@ -579,6 +579,18 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 let without_context_start = match_without_context.tokens.len()
                     + join_point.prompt_offset
                     - next_prompt.len();
+                event!(
+                    Level::DEBUG,
+                    chunk_idx,
+                    "overlap: {}",
+                    self.whisper
+                        .tokenizer
+                        .decode(
+                            &match_without_context.tokens[without_context_start
+                                ..without_context_start + join_point.overlap_len]
+                        )
+                        .unwrap()
+                );
                 event!(
                     Level::DEBUG,
                     chunk_idx,
@@ -896,7 +908,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
             for (i, beam) in beams.iter().enumerate() {
                 event!(
                     Level::DEBUG,
-                    chunk_idx,
+                    chunk_idx = x[chunk_idx].0,
                     "beam #{}: {} {} ({} new tokens)",
                     i,
                     self.whisper
@@ -911,14 +923,14 @@ impl<'w> WhisperTranscriptionSession<'w> {
             let mut outputs = vec![];
             for (i, seq) in beams.iter().enumerate() {
                 let mut add_sequence = |peel: usize, last_token_penalty: f32| {
-                    let mut new_seq = seq.with_x_tokens_removed_from_end(peel);
+                    let mut new_seq = seq.with_x_tokens_removed_from_end(peel, true);
                     let new_seq_len = new_seq.len();
                     if new_seq_len > 0 {
                         new_seq.logprobs[new_seq_len - 1] += last_token_penalty.ln();
                     }
                     event!(
                         Level::DEBUG,
-                        chunk_idx,
+                        chunk_idx = x[chunk_idx].0,
                         "\t {} {}",
                         self.whisper
                             .tokenizer
@@ -1261,13 +1273,12 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                     argmax = i
                                 }
                             }
-                            let cut_sequence = next_sequence_data.with_x_tokens_removed_from_end(
-                                self.whisper.max_tokens_without_timing_progress - argmax,
-                            );
+                            let cut_sequence = next_sequence_data
+                                .with_x_tokens_removed_from_end(eot_probs.len() - argmax, false);
                             event!(
                                 Level::TRACE,
                                 chunk_idx = x[chunk_idx].0,
-                                "{} (score: {}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> finished (cut tokens of end because no progress)",
+                                "{} (score: {}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> finished (cut tokens off the end because no progress)",
                                 self.whisper.tokenizer.decode(&next_sequence_data.tokens)?,
                                 score
                             );
@@ -1561,13 +1572,23 @@ impl SequenceData {
         }
     }
 
-    fn with_x_tokens_removed_from_end(&self, x: usize) -> Self {
+    fn with_x_tokens_removed_from_end(
+        &self,
+        x: usize,
+        keep_one_more_alignment_data_entry: bool,
+    ) -> Self {
         SequenceData {
             tokens: self.tokens[..self.tokens.len() - x].to_vec(),
             logprobs: self.logprobs[..self.logprobs.len() - x].to_vec(),
             naive_token_times: self.naive_token_times[..self.naive_token_times.len() - x].to_vec(),
             eot_prob: self.eot_prob[..self.eot_prob.len() - x].to_vec(),
-            alignment_data: self.alignment_data.with_elements_removed_from_end(x - 1),
+            alignment_data: self.alignment_data.with_elements_removed_from_end(
+                x - if keep_one_more_alignment_data_entry {
+                    1
+                } else {
+                    0
+                },
+            ),
             new_tokens: self.new_tokens.saturating_sub(x),
             tokens_since_last_punct: self.tokens_since_last_punct - x,
         }
