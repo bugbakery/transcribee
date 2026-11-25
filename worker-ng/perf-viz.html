@@ -31,6 +31,13 @@ filter: <select id="filter">
     <option value="backend">backend</option>
 </select>
 <select id="filter_value"></select>
+filter2: <select id="filter2">
+    <option value="none">none</option>
+    <option value="machine">machine</option>
+    <option value="task">task</option>
+    <option value="backend">backend</option>
+</select>
+<select id="filter2_value"></select>
 
 <div id="main"></div>
 
@@ -53,12 +60,22 @@ filter: <select id="filter">
         updateFilterValues();
         filter.addEventListener("change", updateFilterValues)
 
+        updateFilter2Values = () => {
+            document.getElementById("filter2_value").innerHTML = options[filter2.value]
+                .map(x => `<option value="${x}">${x}</option>`)
+                .reduce((a, b) => a + b, "")
+        }
+        updateFilter2Values();
+        filter2.addEventListener("change", updateFilter2Values)
+
         chart = echarts.init(main);
         updateChart = async () => {
-            if (filter.value == 'none') {
-                filter_str = ``;
-            } else {
-                filter_str = ` && ${filter.value}="${filter_value.value}"`
+            filter_str = ``;
+            if (filter.value != 'none') {
+                filter_str += ` && ${filter.value}="${filter_value.value}"`
+            }
+            if (filter2.value != 'none') {
+                filter_str += ` && ${filter2.value}="${filter2_value.value}"`
             }
             data = Object.fromEntries((await Promise.all(
                 options[x.value].map(async xi => {
@@ -110,7 +127,7 @@ filter: <select id="filter">
             })
         };
         updateChart();
-        [filter, filter_value, x, group].forEach(e => {
+        [filter2_value, filter_value, x, group].forEach(e => {
             e.addEventListener("change", updateChart)
         });
     })
