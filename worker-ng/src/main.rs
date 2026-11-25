@@ -34,6 +34,11 @@ const WHISPER_LARGE_V3_TURBO: RemoteModel = RemoteModel {
 async fn main() -> Result<()> {
     #[cfg(feature = "debug-logging")]
     tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .or_else(|_| tracing_subscriber::EnvFilter::try_new("warn,worker_ng=trace"))
+                .unwrap(),
+        )
         .with(venator::Venator::default())
         .with(tracing_perfetto::PerfettoLayer::new(std::sync::Mutex::new(
             std::fs::File::create("target/trace.pftrace").unwrap(),
@@ -44,7 +49,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .or_else(|_| tracing_subscriber::EnvFilter::try_new("ort=warn,info"))
+                .or_else(|_| tracing_subscriber::EnvFilter::try_new("warn,worker_ng=info"))
                 .unwrap(),
         )
         .with(tracing_subscriber::fmt::layer())
