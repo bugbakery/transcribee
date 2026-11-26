@@ -12,25 +12,29 @@ pub type AlignmentData = Array4<f32>; // [batch, heads, tokens, encoder_frames]
 pub type DynWhisperDecoderBackend = Box<dyn WhisperDecoderBackend + Send>;
 pub type WhisperDecoderBackendFactory = Box<dyn Fn() -> Result<DynWhisperDecoderBackend>>;
 
-pub fn get_backends(_model_folder: &str) -> Vec<(&str, WhisperDecoderBackendFactory)> {
+pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFactory)> {
     #[allow(unused)]
     macro_rules! b {
-        ($name:expr, $init:expr) => {
-            ($name, Box::new(|| ($init).map(|b| Box::new(b) as _)))
-        };
+        ($name:expr, $init:expr) => {{
+            let model_path = model_path.to_string();
+            (
+                $name.to_string(),
+                Box::new(move || $init(&model_path).map(|b| Box::new(b) as _)),
+            )
+        }};
     }
 
     #[rustfmt::skip]
-    let backends: Vec<(&str, WhisperDecoderBackendFactory)> = vec![
+    let backends: Vec<(String, WhisperDecoderBackendFactory)> = vec![
         #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime OpenVINO GPU", crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(ort::ep::OpenVINO::default().with_device_type("GPU").build().error_on_failure(), "./target/whisper_large_v3_turbo_decoder.onnx")),
+        b!("ONNX Runtime OpenVINO GPU", |model_path: &str| crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(ort::ep::OpenVINO::default().with_device_type("GPU").build().error_on_failure(), model_path)),
         #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime WebGPU diy attn", crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(ort::ep::WebGPU::default().build().error_on_failure(), "./target/whisper_large_v3_turbo_decoder.onnx")),
+        b!("ONNX Runtime WebGPU diy attn", |model_path: &str| crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(ort::ep::WebGPU::default().build().error_on_failure(), model_path)),
 
         #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime OpenVINO CPU", crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(ort::ep::OpenVINO::default().with_device_type("CPU").build().error_on_failure(), "./target/whisper_large_v3_turbo_decoder.onnx")),
+        b!("ONNX Runtime OpenVINO CPU", |model_path: &str| crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(ort::ep::OpenVINO::default().with_device_type("CPU").build().error_on_failure(), model_path)),
         #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime CPU diy attn", crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(ort::ep::CPU::default().build(), "./target/whisper_large_v3_turbo_decoder.onnx")),
+        b!("ONNX Runtime CPU diy attn", |model_path: &str| crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(ort::ep::CPU::default().build(), model_path)),
     ];
     backends
 }
@@ -321,18 +325,18 @@ mod test {
 
     #[tokio::test]
     async fn test_backends() {
-        crate::WHISPER_LARGE_V3_TURBO
+        let model = crate::WHISPER_LARGE_V3_TURBO
             .ensure_downloaded(|_, _| {})
             .await
             .unwrap();
 
         let mut fail = false;
-        for (name, backend) in get_backends("") {
+        for (name, backend) in get_backends(model.into_string().unwrap()) {
             println!("\ntesting decode backend {name}");
             let mut backend = backend().unwrap();
-            fail |= !prefill_works(name, &mut backend);
-            fail |= !decode_works(name, &mut backend);
-            fail |= !different_length_batches_work(name, &mut backend);
+            fail |= !prefill_works(&name, &mut backend);
+            fail |= !decode_works(&name, &mut backend);
+            fail |= !different_length_batches_work(&name, &mut backend);
         }
         assert!(!fail);
     }

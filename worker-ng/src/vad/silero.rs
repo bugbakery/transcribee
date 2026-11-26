@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::{
-    audio_reader::AudioReader, backends::onnx::ORT_RUNTIME, model_downloader::RemoteModel,
+    audio_reader::AudioReader, backends::onnx::ORT_RUNTIME, model_downloader::RemoteModelFile,
 };
 use anyhow::Result;
 use ndarray::{Array1, Array2, Array3};
@@ -10,7 +10,7 @@ use ort::{
     value::Value,
 };
 
-pub const SILERO_VAD: RemoteModel = RemoteModel {
+pub const SILERO_VAD: RemoteModelFile = RemoteModelFile {
     url: "https://huggingface.co/BricksDisplay/silero-vad-6.2/resolve/main/onnx/model_fp16.onnx",
     name: "silero.onnx",
     size: 1228183,

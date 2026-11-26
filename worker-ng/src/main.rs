@@ -1,17 +1,11 @@
+use crate::audio_reader::AudioReader;
 use crate::benchmark::{benchmark_whisper, get_system_string};
 use crate::transcribee_worker::run_worker;
-use crate::whisper::tokenizer::Tokenizer;
-use crate::{
-    audio_reader::AudioReader,
-    model_downloader::RemoteModel,
-    whisper::{decoder, decoder_loop::WhisperModel, encoder},
-};
+use crate::whisper::models::WHISPER_LARGE_V3_TURBO;
+use crate::whisper::select_backend::select_backend;
 use anyhow::{Ok, Result};
 use clap::{Arg, Command};
 use indicatif::ProgressBar;
-use std::fs::File;
-use std::io::Write;
-use tracing::{Level, event};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod audio_reader;
@@ -23,12 +17,6 @@ mod transcribee_api_client;
 mod transcribee_worker;
 mod vad;
 mod whisper;
-
-const WHISPER_LARGE_V3_TURBO: RemoteModel = RemoteModel {
-    url: "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/main/model.safetensors",
-    name: "whisper_large_v3_turbo.safetensors",
-    size: 1617824864,
-};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -73,78 +61,55 @@ async fn main() -> Result<()> {
         )
         .get_matches();
 
-    let pb = ProgressBar::new(0).with_message("downloading whisper model");
-    WHISPER_LARGE_V3_TURBO
-        .ensure_downloaded(|done, total| {
-            pb.set_position(done);
-            pb.set_length(total)
-        })
-        .await?;
-
     if m.subcommand_matches("sysinfo").is_some() {
         println!("{}", get_system_string());
     } else if m.subcommand_matches("benchmark").is_some() {
-        benchmark_whisper().await?
+        println!("downloading model...");
+        let pb = ProgressBar::new(0).with_message("downloading whisper model");
+
+        let model = WHISPER_LARGE_V3_TURBO;
+        model
+            .weights
+            .ensure_downloaded(|done, total| {
+                pb.set_position(done);
+                pb.set_length(total)
+            })
+            .await?;
+        model
+            .tokenizer
+            .ensure_downloaded(|_done, _total| {})
+            .await?;
+
+        benchmark_whisper(&model).await?
     } else if let Some(matches) = m.subcommand_matches("work") {
         let base_url = matches.get_one::<String>("coordinator").unwrap();
         let token = matches.get_one::<String>("token").unwrap();
         run_worker(base_url, token).await?;
     } else if let Some(matches) = m.subcommand_matches("transcribe") {
+        println!("downloading model...");
+        let pb = ProgressBar::new(0).with_message("downloading whisper model");
+
+        let model = WHISPER_LARGE_V3_TURBO;
+        model
+            .weights
+            .ensure_downloaded(|done, total| {
+                pb.set_position(done);
+                pb.set_length(total)
+            })
+            .await?;
+        model
+            .tokenizer
+            .ensure_downloaded(|_done, _total| {})
+            .await?;
+
+        let mut whisper = select_backend(&model)?;
+
         let f = matches.get_one::<String>("in_file").unwrap();
         let ar = AudioReader::new(f)?;
-
-        // todo: store benchmark somewhere and pick the fastest
-        let encoder = 'backend_search: {
-            for (name, factory) in encoder::get_backends("target/") {
-                match factory() {
-                    Result::Ok(backend) => {
-                        event!(Level::INFO, "selected encoder backend {name}");
-                        break 'backend_search backend;
-                    }
-                    Err(e) => {
-                        event!(
-                            Level::WARN,
-                            "could not construct encoder backend {name}: {e:?}"
-                        );
-                    }
-                }
-            }
-            panic!("did not find a working encoder backend")
-        };
-        let decoder = 'backend_search: {
-            for (name, factory) in decoder::get_backends("target/") {
-                match factory() {
-                    Result::Ok(backend) => {
-                        event!(Level::INFO, "selected decoder backend {name}");
-                        break 'backend_search backend;
-                    }
-                    Err(e) => {
-                        event!(
-                            Level::WARN,
-                            "could not construct decoder backend {name}: {e:?}"
-                        );
-                    }
-                }
-            }
-            panic!("did not find a working decoder backend")
-        };
-
-        let tokenizer = Tokenizer::new().await?;
-        let mut whisper = WhisperModel::new(encoder, decoder, tokenizer, 5)?;
-
-        let mut i = 0;
-        let mut file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open("target/transcript.json")?;
         whisper
             .new_session(ar, None)
             .with_new_bar_listener(move |bar| {
-                println!("{i}: {}", bar.as_string());
-                writeln!(&mut file, "{}", bar.as_json()).unwrap();
-                i += 1;
+                println!("{}", bar.as_string());
             })
             .transcribe()?;
     }

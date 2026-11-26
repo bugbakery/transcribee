@@ -1616,15 +1616,6 @@ impl WhisperBar {
         }
         to_return
     }
-    pub fn as_json(&self) -> String {
-        let mut to_return = "[\n".to_string();
-        for atom in &self.atoms {
-            to_return += &atom.as_json();
-            to_return += ",\n";
-        }
-        to_return += "]";
-        to_return
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1671,23 +1662,6 @@ impl Atom {
                 *conf_ts = (*conf_ts + *other_conf_ts) / 2.;
             }
             _ => unimplemented!(),
-        }
-    }
-
-    fn as_json(&self) -> String {
-        match self {
-            Atom::WithTiming {
-                text,
-                conf,
-                start,
-                end,
-                conf_ts,
-            } => format!(
-                "{{ \"text\": \"{text}\", \"conf\": {conf}, \"start\": {start}, \"end\": {end}, \"conf_ts\": {conf_ts} }}",
-            ),
-            Atom::WithoutTiming { text, conf } => {
-                format!("{{ \"text\": \"{text}\", \"conf\": {conf} }}",)
-            }
         }
     }
 }

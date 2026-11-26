@@ -11,33 +11,37 @@ const CHUNK_LEN_S: usize = 30;
 pub type DynWhisperEncoderBackend = Box<dyn WhisperEncoderBackend + Send>;
 pub type WhisperEncoderBackendFactory = Box<dyn Fn() -> Result<DynWhisperEncoderBackend>>;
 
-pub fn get_backends(_model_folder: &str) -> Vec<(&str, WhisperEncoderBackendFactory)> {
+pub fn get_backends(model_path: &str) -> Vec<(String, WhisperEncoderBackendFactory)> {
     #[allow(unused)]
     macro_rules! b {
-        ($name:expr, $init:expr) => {
-            ($name, Box::new(|| ($init).map(|b| Box::new(b) as _)))
-        };
+        ($name:expr, $init:expr) => {{
+            let model_path = model_path.to_string();
+            (
+                $name.to_string(),
+                Box::new(move || $init(&model_path).map(|b| Box::new(b) as _)),
+            )
+        }};
     }
 
     #[rustfmt::skip]
-    let backends: Vec<(&str, WhisperEncoderBackendFactory)> = vec![
+    let backends: Vec<(String, WhisperEncoderBackendFactory)> = vec![
         #[cfg(feature = "backend-mlx")]
-        b!("MLX GPU", crate::backends::mlx::whisper_encoder::WhisperEncoderMlx::new(mlx_rs::DeviceType::Gpu, "./target/whisper_large_v3_turbo.safetensors")),
+        b!("MLX GPU", |model_path: &str| crate::backends::mlx::whisper_encoder::WhisperEncoderMlx::new(mlx_rs::DeviceType::Gpu, model_path)),
         #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime OpenVINO GPU", crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::OpenVINO::default().with_device_type("GPU").build().error_on_failure(), "./target/whisper_large_v3_turbo_decoder.onnx")),
+        b!("ONNX Runtime OpenVINO GPU", |model_path: &str| crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::OpenVINO::default().with_device_type("GPU").build().error_on_failure(), model_path)),
         #[cfg(feature = "backend-burn")]
-        b!("Burn WebGPU", crate::backends::burn::whisper_encoder::WhisperEncoderBurn::new(burn_tensor::Device::wgpu(Default::default()), "./target/whisper_large_v3_turbo.safetensors")),
+        b!("Burn WebGPU", |model_path: &str| crate::backends::burn::whisper_encoder::WhisperEncoderBurn::new(burn_tensor::Device::wgpu(Default::default()), model_path)),
         #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime WebGPU diy attn", crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::WebGPU::default().build().error_on_failure(), "./target/whisper_large_v3_turbo_encoder.onnx")),
+        b!("ONNX Runtime WebGPU diy attn", |model_path: &str| crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::WebGPU::default().build().error_on_failure(), model_path)),
 
         #[cfg(feature = "backend-mlx")]
-        b!("MLX CPU", crate::backends::mlx::whisper_encoder::WhisperEncoderMlx::new(mlx_rs::DeviceType::Cpu, "./target/whisper_large_v3_turbo.safetensors")),
+        b!("MLX CPU", |model_path: &str| crate::backends::mlx::whisper_encoder::WhisperEncoderMlx::new(mlx_rs::DeviceType::Cpu, model_path)),
         #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime OpenVINO CPU", crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::OpenVINO::default().with_device_type("CPU").build().error_on_failure(), "./target/whisper_large_v3_turbo_decoder.onnx")),
+        b!("ONNX Runtime OpenVINO CPU", |model_path: &str| crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::OpenVINO::default().with_device_type("CPU").build().error_on_failure(), model_path)),
         #[cfg(feature = "backend-burn")]
-        b!("Burn flex (CPU)", crate::backends::burn::whisper_encoder::WhisperEncoderBurn::new(burn_tensor::Device::flex(), "./target/whisper_large_v3_turbo.safetensors")),
+        b!("Burn flex (CPU)", |model_path: &str| crate::backends::burn::whisper_encoder::WhisperEncoderBurn::new(burn_tensor::Device::flex(), model_path)),
         #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime CPU diy attn", crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::CPU::default().build(), "./target/whisper_large_v3_turbo_encoder.onnx")),
+        b!("ONNX Runtime CPU diy attn", |model_path: &str| crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::CPU::default().build(), model_path)),
     ];
     backends
 }
@@ -109,20 +113,20 @@ mod test {
     #[tokio::test]
     async fn test_backends() {
         use crate::whisper::reference::get_reference_data;
-        crate::WHISPER_LARGE_V3_TURBO
+        let model = crate::WHISPER_LARGE_V3_TURBO
             .ensure_downloaded(|_, _| {})
             .await
             .unwrap();
         let mel = get_reference_data("mel.npy").unwrap();
         let mut fail = false;
-        for (name, backend) in get_backends("") {
+        for (name, backend) in get_backends(model.into_string().unwrap()) {
             println!("\ntesting backend {name}");
             let mut backend = backend().unwrap();
             let encoded = backend
                 .encode(mel.clone().into_dimensionality().unwrap())
                 .unwrap();
             let is_similiar =
-                is_similiar_to_reference("encoded.npy", name, encoded.clone().into_dyn(), 0.05);
+                is_similiar_to_reference("encoded.npy", &name, encoded.clone().into_dyn(), 0.05);
             if is_similiar {
                 println!("-> PASS: backend {name} is similiar to encoder reference\n");
             } else {
