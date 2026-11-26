@@ -1,14 +1,8 @@
-use crate::model_downloader::RemoteModel;
 use anyhow::{Result, anyhow, bail};
 use ndarray::Array1;
 use std::sync::Mutex;
 use tokenizers::Tokenizer as HfTokenizer;
 
-pub const WHISPER_V3_LARGE_TOKENIZER_JSON: RemoteModel = RemoteModel {
-    url: "https://huggingface.co/openai/whisper-large-v3/resolve/main/tokenizer.json",
-    name: "whisper-large-v3-turbo-tokenizer.json",
-    size: 2480617,
-};
 pub const NUM_TOKENS: usize = 51866;
 
 pub const LANGUAGES: [(&str, &str); 100] = [
@@ -130,12 +124,8 @@ pub struct Tokenizer {
     special_tokens_mask: Mutex<Option<Array1<f32>>>,
 }
 impl Tokenizer {
-    pub async fn new() -> Result<Self> {
-        let tokenizer_file = WHISPER_V3_LARGE_TOKENIZER_JSON
-            .ensure_downloaded(|_, _| {})
-            .await?;
-
-        let tokenizer = HfTokenizer::from_file(tokenizer_file).unwrap();
+    pub fn new(tokenizer_json_path: &str) -> Result<Self> {
+        let tokenizer = HfTokenizer::from_file(tokenizer_json_path).unwrap();
         Ok(Self {
             tokenizer,
             non_speech_tokens_mask: Mutex::new(None),

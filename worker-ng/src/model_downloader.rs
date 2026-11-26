@@ -1,15 +1,22 @@
 use anyhow::{Context, Result};
 use futures::stream::StreamExt;
-use std::{fs, io::Write, path::PathBuf};
+use std::{env, fs, io::Write, path::PathBuf};
 
-pub const MODELS_BASE_PATH: &str = "./target/";
+pub fn models_base_path() -> String {
+    let models_base_path = match env::var("MODELS_DIR") {
+        Ok(models_dir) => models_dir,
+        Err(_) => ".data/models/".to_string(),
+    };
+    fs::create_dir_all(&models_base_path).unwrap();
+    models_base_path
+}
 
-pub struct RemoteModel {
+pub struct RemoteModelFile {
     pub url: &'static str,
     pub name: &'static str,
     pub size: u64,
 }
-impl RemoteModel {
+impl RemoteModelFile {
     pub async fn ensure_downloaded(
         &self,
         mut progress_callback: impl FnMut(u64, u64),
@@ -52,7 +59,15 @@ impl RemoteModel {
     }
 
     fn local_path(&self) -> PathBuf {
-        let base = PathBuf::from(MODELS_BASE_PATH);
+        let base = PathBuf::from(models_base_path());
         base.join(self.name)
+    }
+
+    pub fn assume_downloaded(&self) -> String {
+        let local_path = self.local_path();
+        if !local_path.exists() {
+            panic!("model file is not downloaded even if we assumed it is")
+        }
+        local_path.into_string().unwrap()
     }
 }

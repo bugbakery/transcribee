@@ -2,13 +2,14 @@ use crate::audio_reader::AudioReader;
 use crate::transcribee_api_client::{
     Task, TaskParameters, TaskProgress, TranscribeeWorkerApiClient,
 };
-use crate::whisper::decoder_loop::{WhisperBar, WhisperModel};
-use crate::whisper::tokenizer::Tokenizer;
-use crate::whisper::{decoder, encoder};
+use crate::whisper::decoder_loop::WhisperBar;
+use crate::whisper::models::WHISPER_LARGE_V3_TURBO;
+use crate::whisper::select_backend::select_backend;
 use anyhow::{Ok, Result};
 use automerge::transaction::Transactable;
 use automerge::{Automerge, ReadDoc};
 use futures::{SinkExt, StreamExt};
+use serde_json::json;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -86,12 +87,25 @@ pub async fn process_task(
     progress: Arc<Mutex<TaskProgress>>,
     client: Arc<tokio::sync::Mutex<TranscribeeWorkerApiClient>>,
 ) -> Result<()> {
-    let encoder = encoder::get_backends("target/").remove(0).1().unwrap();
-    let decoder = decoder::get_backends("target/").remove(0).1().unwrap();
-    let tokenizer = Tokenizer::new().await?;
-    let whisper = Arc::new(Mutex::new(WhisperModel::new(
-        encoder, decoder, tokenizer, 5,
-    )?));
+    let model = WHISPER_LARGE_V3_TURBO;
+    model
+        .weights
+        .ensure_downloaded(|done, total| {
+            let mut progress = progress.lock().unwrap();
+            progress.progress = Some(0.0);
+            progress.step = "downloading_model".to_string();
+            progress.extra_data = json!({
+                "download_model_loaded": done,
+                "download_model_total": total,
+            });
+        })
+        .await?;
+    model
+        .tokenizer
+        .ensure_downloaded(|_done, _total| {})
+        .await?;
+
+    let mut whisper = select_backend(&model)?;
 
     let media_file = task.document.media_files.first().unwrap();
     let media_file = client.lock().await.get_media(media_file).await?;
@@ -215,11 +229,8 @@ pub async fn process_task(
         }
     };
 
-    let whisper = whisper.clone();
     spawn_blocking(move || {
         whisper
-            .lock()
-            .unwrap()
             .new_session(ar, language)
             .with_new_bar_listener(on_new_bar)
             .with_progress_listener(on_progress)
