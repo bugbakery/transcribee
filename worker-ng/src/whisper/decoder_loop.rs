@@ -407,13 +407,13 @@ impl<'w> WhisperTranscriptionSession<'w> {
             )?;
             let start = Instant::now();
             let mel = compute_mel(samples.to_vec())?;
-            let mut encoded = self.whisper.encoder.encode(mel)?;
+            let encoded = self.whisper.encoder.encode(mel)?;
             self.timing_helper.encode.push(start.elapsed());
 
             // mask away the parts that are not enceded (tryout of just running the encoder on smaller chunks)
             // this sometimes breaks the encoder generating eot tokens (baad)
-            let mask_start = ((chunk.end - chunk.start) / 30. * 1500.) as usize;
-            *encoded.slice_mut(s![mask_start..1500, ..]) *= 0.0;
+            // let mask_start = ((chunk.end - chunk.start) / 30. * 1500.) as usize;
+            // *encoded.slice_mut(s![mask_start..1500, ..]) *= 0.0;
 
             self.encoded_chunks[chunk_idx] = Some(encoded);
         }
@@ -1278,15 +1278,24 @@ impl<'w> WhisperTranscriptionSession<'w> {
                             event!(
                                 Level::TRACE,
                                 chunk_idx = x[chunk_idx].0,
-                                "{} (score: {}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> finished (cut tokens off the end because no progress)",
+                                "{} (score: {}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> finished (cut {} tokens off the end because no progress)",
                                 self.whisper.tokenizer.decode(&next_sequence_data.tokens)?,
-                                score
+                                score,
+                                eot_probs.len() - argmax,
                             );
                             event!(
                                 Level::TRACE,
                                 chunk_idx = x[chunk_idx].0,
                                 "cut tokens of end eot probs: {:?}",
                                 eot_probs
+                            );
+                            event!(
+                                Level::TRACE,
+                                chunk_idx = x[chunk_idx].0,
+                                "before eot probs: {:?}",
+                                &next_sequence_data.eot_prob[..next_sequence_data.eot_prob.len()
+                                    - self.whisper.max_tokens_without_timing_progress]
+
                             );
                             finished[chunk_idx].push(cut_sequence);
                             break;
