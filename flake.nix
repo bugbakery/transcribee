@@ -40,7 +40,7 @@
       {
         formatter = pkgs.nixfmt-rfc-style;
 
-        devShells.default = pkgs.mkShellNoCC {
+        devShells.default = pkgs.mkShell {
           packages = [
             python
             pkgs.uv
