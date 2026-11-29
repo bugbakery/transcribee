@@ -39,8 +39,8 @@ async fn run_worker_and_adapter() -> (Child, WorkerAdapter, JoinHandle<()>) {
         .env("WORKER_TYPE", "desktop")
         .current_dir("../../worker")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // .stdout(Stdio::piped())
+        // .stderr(Stdio::piped())
         .spawn()
         .unwrap();
 
@@ -82,7 +82,7 @@ async fn main() {
             audio_path,
             TranscribeTaskParameters {
                 lang: "auto".to_string(),
-                model: "tiny".to_string(),
+                model: "large".to_string(),
             },
         )
         .await;

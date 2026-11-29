@@ -4,6 +4,7 @@ use stft_rs::{
     BatchStftF32, StftConfigF32,
     mel::{BatchMelSpectrogramF32, MelConfigF32},
 };
+use crate::backends::onnx::ORT_RUNTIME;
 
 const SAMPLE_RATE: usize = 16_000;
 const CHUNK_LEN_S: usize = 30;
@@ -27,22 +28,60 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperEncoderBackendFacto
     let backends: Vec<(String, WhisperEncoderBackendFactory)> = vec![
         #[cfg(feature = "backend-mlx")]
         b!("MLX GPU", |model_path: &str| crate::backends::mlx::whisper_encoder::WhisperEncoderMlx::new(mlx_rs::DeviceType::Gpu, model_path)),
-        #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime OpenVINO GPU", |model_path: &str| crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::OpenVINO::default().with_device_type("GPU").build().error_on_failure(), model_path)),
-        #[cfg(feature = "backend-burn")]
-        b!("Burn WebGPU", |model_path: &str| crate::backends::burn::whisper_encoder::WhisperEncoderBurn::new(burn_tensor::Device::wgpu(Default::default()), model_path)),
-        #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime WebGPU diy attn", |model_path: &str| crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::WebGPU::default().build().error_on_failure(), model_path)),
-
         #[cfg(feature = "backend-mlx")]
         b!("MLX CPU", |model_path: &str| crate::backends::mlx::whisper_encoder::WhisperEncoderMlx::new(mlx_rs::DeviceType::Cpu, model_path)),
-        #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime OpenVINO CPU", |model_path: &str| crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::OpenVINO::default().with_device_type("CPU").build().error_on_failure(), model_path)),
-        #[cfg(feature = "backend-burn")]
-        b!("Burn flex (CPU)", |model_path: &str| crate::backends::burn::whisper_encoder::WhisperEncoderBurn::new(burn_tensor::Device::flex(), model_path)),
-        #[cfg(feature = "backend-onnxruntime")]
-        b!("ONNX Runtime CPU diy attn", |model_path: &str| crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(ort::ep::CPU::default().build(), model_path)),
     ];
+
+        #[cfg(feature = "backend-onnxruntime")]
+    for device in ORT_RUNTIME.devices() {
+        let hardware_device = device.hardware_device();
+        // TODO: this is broken for now
+        if hardware_device.ty() == ort::memory::DeviceType::NPU {
+            continue;
+        }
+        // TODO: whats the preference for these vs others?
+        if device.ep().unwrap() == "OpenVINOExecutionProvider.AUTO" {
+            continue;
+        }
+        let name = format!(
+            "ONNX: {ep}: {ty:?} 0x{vendor_id:x}",
+            ty = hardware_device.ty(),
+            ep = device.ep().unwrap(),
+            vendor_id = hardware_device.vendor_id()
+        );
+        println!("{} vendor: {}, vendor id: 0x{:x}, id: {}", name, hardware_device.vendor().unwrap(), hardware_device.vendor_id(), hardware_device.id());
+        let device_ptr = device.ptr();
+        backends.push(b!(name, {
+            let device = ORT_RUNTIME
+                .devices()
+                .find(|d| d.ptr() == device_ptr)
+                .unwrap();
+            crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(
+                device,
+                "./target/whisper_large_v3_turbo.safetensors",
+            )
+        }));
+    }
+
+    backends.append(&mut vec![
+        #[cfg(feature = "backend-burn")]
+        b!(
+            "Burn WebGPU",
+            crate::backends::burn::whisper_encoder::WhisperEncoderBurn::new(
+                burn_tensor::Device::wgpu(Default::default()),
+                "./target/whisper_large_v3_turbo.safetensors"
+            )
+        ),
+        #[cfg(feature = "backend-burn")]
+        b!(
+            "Burn flex (CPU)",
+            crate::backends::burn::whisper_encoder::WhisperEncoderBurn::new(
+                burn_tensor::Device::flex(),
+                "./target/whisper_large_v3_turbo.safetensors"
+            )
+        ),
+    ]);
+
     backends
 }
 
