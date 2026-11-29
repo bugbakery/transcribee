@@ -576,9 +576,8 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         .decode(&with_context.tokens[..join_point.offset_in_with_context])
                         .unwrap()
                 );
-                let without_context_start = match_without_context.tokens.len()
-                    + join_point.prompt_offset
-                    - next_prompt.len();
+                let without_context_start =
+                    match_without_context.len() + join_point.prompt_offset - next_prompt.len();
                 event!(
                     Level::DEBUG,
                     chunk_idx,
@@ -602,34 +601,32 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 );
 
                 let len_before = with_context.len() as i64;
-                with_context.tokens =
-                    with_context.tokens[..join_point.offset_in_with_context].to_vec();
-                with_context.logprobs =
-                    with_context.logprobs[..join_point.offset_in_with_context].to_vec();
-                with_context.alignment_data =
-                    with_context.alignment_data.with_elements_removed_from_end(
-                        with_context.alignment_data.len() - join_point.offset_in_with_context,
-                    );
-
-                with_context
+                let mut frankensteined_bar = with_context.with_x_tokens_removed_from_end(
+                    with_context.len() - join_point.offset_in_with_context,
+                    false,
+                );
+                frankensteined_bar
                     .tokens
                     .extend_from_slice(&match_without_context.tokens[without_context_start..]);
-                with_context
+                frankensteined_bar
                     .logprobs
                     .extend_from_slice(&match_without_context.logprobs[without_context_start..]);
                 for x in &match_without_context
                     .alignment_data
                     .to_vec(without_context_start)
                 {
-                    with_context.alignment_data =
-                        with_context.alignment_data.with_element(x.clone());
+                    frankensteined_bar.alignment_data =
+                        frankensteined_bar.alignment_data.with_element(x.clone());
                 }
-                with_context.new_tokens = (with_context.new_tokens as i64
-                    + (with_context.len() as i64 - len_before))
+                frankensteined_bar.new_tokens = (frankensteined_bar.new_tokens as i64
+                    + (frankensteined_bar.len() as i64 - len_before))
                     as usize;
-                assert_eq!(with_context.alignment_data.len(), with_context.len());
+                assert_eq!(
+                    frankensteined_bar.alignment_data.len(),
+                    frankensteined_bar.len()
+                );
 
-                with_context
+                frankensteined_bar
             }
         } else {
             chunk[0].clone()
@@ -1590,7 +1587,7 @@ impl SequenceData {
             tokens: self.tokens[..self.tokens.len() - x].to_vec(),
             logprobs: self.logprobs[..self.logprobs.len() - x].to_vec(),
             naive_token_times: self.naive_token_times[..self.naive_token_times.len() - x].to_vec(),
-            eot_prob: self.eot_prob[..self.eot_prob.len() - x].to_vec(),
+            eot_prob: self.eot_prob[..self.eot_prob.len().saturating_sub(x)].to_vec(),
             alignment_data: self.alignment_data.with_elements_removed_from_end(
                 x - if keep_one_more_alignment_data_entry {
                     1
@@ -1599,7 +1596,7 @@ impl SequenceData {
                 },
             ),
             new_tokens: self.new_tokens.saturating_sub(x),
-            tokens_since_last_punct: self.tokens_since_last_punct - x,
+            tokens_since_last_punct: self.tokens_since_last_punct.saturating_sub(x),
         }
     }
 }
