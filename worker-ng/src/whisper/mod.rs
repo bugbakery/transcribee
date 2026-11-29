@@ -5,10 +5,10 @@ pub mod select_backend;
 
 pub mod handle;
 mod math;
+pub mod models;
 mod timing;
 pub mod tokenizer;
 mod tree_list;
-pub mod models;
 
 #[cfg(test)]
 mod reference;
