@@ -3,10 +3,10 @@
 //! logic. This makes it possible to (potentially) write different backends for the performance)
 //! sensitive part while keeping complexity in check.
 
+use crate::backends::onnx::ORT_RUNTIME;
 use anyhow::Result;
 use ndarray::{Array2, Array3, Array4};
 use std::{any::Any, sync::Arc};
-use crate::backends::onnx::ORT_RUNTIME;
 use ort::AsPointer;
 
 pub type TokenLogits = Array3<f32>; // [batch, seq, tokens]
@@ -27,7 +27,7 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
     }
 
     #[rustfmt::skip]
-    let backends: Vec<(String, WhisperDecoderBackendFactory)> = vec![];
+    let mut backends: Vec<(String, WhisperDecoderBackendFactory)> = vec![];
 
     #[cfg(feature = "backend-onnxruntime")]
     for device in ORT_RUNTIME.devices() {
@@ -40,6 +40,10 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
         if device.ep().unwrap() == "OpenVINOExecutionProvider.AUTO" {
             continue;
         }
+        // TODO: whats the preference for these vs others?
+        if device.ep().unwrap() == "CPUExecutionProvider" {
+            continue
+        }
 
         let name = format!(
             "ONNX: {ep}: {ty:?} 0x{vendor_id:x}",
@@ -49,14 +53,14 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
         );
 
         let device_ptr = device.ptr();
-        backends.push(b!(name, {
+        backends.push(b!(name, |model_path| {
             let device = ORT_RUNTIME
                 .devices()
                 .find(|d| d.ptr() == device_ptr)
                 .unwrap();
             crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(
                 device,
-                "./target/whisper_large_v3_turbo.safetensors",
+                model_path,
             )
         }));
     }

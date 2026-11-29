@@ -41,7 +41,7 @@ pub fn select_backend(model: &WhisperModelFiles) -> Result<WhisperModel> {
     };
 
     let tokenizer = Tokenizer::new(&model.tokenizer.assume_downloaded())?;
-    let whisper = WhisperModel::new(encoder, decoder, tokenizer, 5)?;
+    let whisper = WhisperModel::new(encoder, decoder, tokenizer, 10)?;
 
     Ok(whisper)
 }

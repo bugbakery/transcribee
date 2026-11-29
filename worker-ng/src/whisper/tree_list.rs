@@ -2,7 +2,7 @@ use std::{ops::Deref, sync::Arc};
 
 #[derive(Default)]
 pub struct TreeList<T>(Arc<TreeListInner<T>>);
-impl<T> TreeList<T> {
+impl<T: std::default::Default + Clone> TreeList<T> {
     pub fn with_element(&self, element: T) -> Self {
         TreeList(Arc::new(TreeListInner::Element {
             previous: self.clone(),
@@ -22,6 +22,13 @@ impl<T> TreeList<T> {
                 }
             }
         }
+    }
+    pub fn with_elements_removed_from_start(&self, n: usize) -> Self {
+        let mut ret = TreeList::default();
+        for x in self.to_vec(n) {
+            ret = ret.with_element(x)
+        }
+        ret
     }
 }
 impl<T> Deref for TreeList<T> {

@@ -1,3 +1,5 @@
+extern crate blas_src;
+
 use crate::audio_reader::AudioReader;
 use crate::benchmark::{benchmark_whisper, get_system_string};
 use crate::transcribee_worker::run_worker;
@@ -30,7 +32,7 @@ async fn main() -> Result<()> {
         .with(venator::Venator::default())
         .with(tracing_perfetto::PerfettoLayer::new(std::sync::Mutex::new(
             std::fs::File::create("target/trace.pftrace").unwrap(),
-        )))
+        )).with_debug_annotations(true))
         .init();
 
     #[cfg(not(feature = "debug-logging"))]
@@ -106,6 +108,7 @@ async fn main() -> Result<()> {
 
         let f = matches.get_one::<String>("in_file").unwrap();
         let ar = AudioReader::new(f)?;
+
         whisper
             .new_session(ar, None)
             .with_new_bar_listener(move |bar| {

@@ -5,7 +5,6 @@ use crate::whisper::encoder::WhisperEncoderBackend;
 use anyhow::{Result, format_err};
 use ndarray::{Array2, Axis};
 use ort::{
-    ep::ExecutionProviderDispatch,
     session::{Session, builder::GraphOptimizationLevel},
     value::Value,
     device::Device,
@@ -18,8 +17,16 @@ pub struct WhisperEncoderOrt {
 }
 impl WhisperEncoderOrt {
     pub fn new(device: Device<'_>, model_path: &str) -> Result<Self> {
-        let options = vec![("WebGpuExecutionProvider.adapterIndex".to_string(), "1".to_string())];
+        let options = vec![
+            ("WebGpuExecutionProvider.adapterIndex".to_string(), "0".to_string()),
+            ("WebGpuExecutionProvider.storageBufferCacheMode".to_string(), "disabled".to_string()),
+            ("WebGpuExecutionProvider.uniformBufferCacheMode".to_string(), "disabled".to_string())
+        ];
         let model = Session::builder(&ORT_RUNTIME)?
+            .with_config_entry("session.execution_order", "memory_efficient")
+            .map_err(|e| format_err!("{}", e.message()))?
+            .with_config_entry("session.execution_mode", "sequential")
+            .map_err(|e| format_err!("{}", e.message()))?
             .with_devices(ensure_with_cpu(&device), Some(&options))
             .map_err(|e| format_err!("{}", e.message()))?
             .with_optimization_level(GraphOptimizationLevel::Level3)

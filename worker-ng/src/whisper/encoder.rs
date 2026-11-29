@@ -1,10 +1,11 @@
+use crate::backends::onnx::ORT_RUNTIME;
 use anyhow::Result;
 use ndarray::{Array2, Axis};
+use ort::AsPointer;
 use stft_rs::{
     BatchStftF32, StftConfigF32,
     mel::{BatchMelSpectrogramF32, MelConfigF32},
 };
-use crate::backends::onnx::ORT_RUNTIME;
 
 const SAMPLE_RATE: usize = 16_000;
 const CHUNK_LEN_S: usize = 30;
@@ -25,14 +26,14 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperEncoderBackendFacto
     }
 
     #[rustfmt::skip]
-    let backends: Vec<(String, WhisperEncoderBackendFactory)> = vec![
+    let mut backends: Vec<(String, WhisperEncoderBackendFactory)> = vec![
         #[cfg(feature = "backend-mlx")]
         b!("MLX GPU", |model_path: &str| crate::backends::mlx::whisper_encoder::WhisperEncoderMlx::new(mlx_rs::DeviceType::Gpu, model_path)),
         #[cfg(feature = "backend-mlx")]
         b!("MLX CPU", |model_path: &str| crate::backends::mlx::whisper_encoder::WhisperEncoderMlx::new(mlx_rs::DeviceType::Cpu, model_path)),
     ];
 
-        #[cfg(feature = "backend-onnxruntime")]
+    #[cfg(feature = "backend-onnxruntime")]
     for device in ORT_RUNTIME.devices() {
         let hardware_device = device.hardware_device();
         // TODO: this is broken for now
@@ -43,6 +44,10 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperEncoderBackendFacto
         if device.ep().unwrap() == "OpenVINOExecutionProvider.AUTO" {
             continue;
         }
+        // TODO: whats the preference for these vs others?
+        if device.ep().unwrap() == "CPUExecutionProvider" {
+            continue
+        }
         let name = format!(
             "ONNX: {ep}: {ty:?} 0x{vendor_id:x}",
             ty = hardware_device.ty(),
@@ -50,15 +55,16 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperEncoderBackendFacto
             vendor_id = hardware_device.vendor_id()
         );
         println!("{} vendor: {}, vendor id: 0x{:x}, id: {}", name, hardware_device.vendor().unwrap(), hardware_device.vendor_id(), hardware_device.id());
+
         let device_ptr = device.ptr();
-        backends.push(b!(name, {
+        backends.push(b!(name, |model_path| {
             let device = ORT_RUNTIME
                 .devices()
                 .find(|d| d.ptr() == device_ptr)
                 .unwrap();
             crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(
                 device,
-                "./target/whisper_large_v3_turbo.safetensors",
+                model_path,
             )
         }));
     }
@@ -69,7 +75,7 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperEncoderBackendFacto
             "Burn WebGPU",
             crate::backends::burn::whisper_encoder::WhisperEncoderBurn::new(
                 burn_tensor::Device::wgpu(Default::default()),
-                "./target/whisper_large_v3_turbo.safetensors"
+                "./target/whisper_large_v3_turbo.safet ensors"
             )
         ),
         #[cfg(feature = "backend-burn")]

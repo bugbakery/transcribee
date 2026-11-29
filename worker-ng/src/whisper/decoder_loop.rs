@@ -263,7 +263,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 .take(
                     self.whisper
                         .max_parallel_chunks
-                        .min(i.saturating_sub(1).max(1)),
+                        // .min(i.saturating_sub(1).max(1)),
                 )
                 .map(|(i, _)| i)
                 .collect();
@@ -500,7 +500,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                     .iter()
                     .find(|seq| seq.tokens.ends_with(next_prompt))
                     .unwrap();
-                let with_context = chunk[0].clone();
+                let with_context = chunk[0].only_new_tokens();
                 struct PossibleJoinPoint {
                     offset_in_with_context: usize,
                     prompt_offset: usize,
@@ -1786,6 +1786,21 @@ impl SequenceData {
             ),
             new_tokens: self.new_tokens.saturating_sub(x),
             tokens_since_last_punct: self.tokens_since_last_punct.saturating_sub(x),
+        }
+    }
+
+    fn only_new_tokens(
+        &self
+    ) -> Self {
+        let cut = self.tokens.len() - self.new_tokens;
+        SequenceData {
+            tokens: self.tokens[cut..].to_vec(),
+            logprobs: self.logprobs[cut..].to_vec(),
+            naive_token_times: self.naive_token_times[self.naive_token_times.len().saturating_sub(self.new_tokens)..].to_vec(),
+            eot_prob: self.eot_prob[self.eot_prob.len().saturating_sub(self.new_tokens)..].to_vec(),
+            alignment_data: self.alignment_data.with_elements_removed_from_start(self.alignment_data.len().saturating_sub(self.new_tokens)),
+            new_tokens: self.new_tokens,
+            tokens_since_last_punct: self.tokens_since_last_punct,
         }
     }
 }
