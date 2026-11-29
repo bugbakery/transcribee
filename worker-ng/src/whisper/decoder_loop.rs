@@ -657,12 +657,18 @@ impl<'w> WhisperTranscriptionSession<'w> {
             let start = alignment[i + 1] as f32 / 1500. * 30. + chunk_range.start;
             let end = alignment[i + 2] as f32 / 1500. * 30. + chunk_range.start;
             let conf = sequence_data.logprobs[new_tokens_start + i].exp();
-            let to_split = if let Some(word) = text.strip_prefix(char::is_whitespace) {
-                // we split the whitespace off the token
+            if let Some(word) = text.strip_prefix(char::is_whitespace) {
+                // for tokens beginning with whitespace, we strip of the whtespace into a seperate
+                // untimed token and use vad data to shrik the time of the rest on the left side
+                atoms.push(Atom::WithoutTiming {
+                    text: text[..text.len() - word.len()].to_string(),
+                    conf,
+                });
+
                 let vad_samples = &self.vad_samples[(start * self.vad_sample_rate) as usize
                     ..(end * self.vad_sample_rate) as usize];
                 let mut seen_speech = false;
-                vad_samples
+                let split_time = vad_samples
                     .iter()
                     .enumerate()
                     .rev()
@@ -675,25 +681,40 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         }
                         false
                     })
-                    .map(|(i, _)| (i as f32 / self.vad_sample_rate, text.len() - word.len()))
-            } else {
-                None
-            };
-            if let Some((split_time, split_str_offset)) = to_split {
+                    .map(|(i, _)| i as f32 / 1500. * 30.);
+
                 atoms.push(Atom::WithTiming {
                     conf,
                     conf_ts: 1.0,
-                    text: text[..split_str_offset].to_string(),
-                    start,
-                    end: start + split_time,
-                });
-                atoms.push(Atom::WithTiming {
-                    conf,
-                    conf_ts: 1.0,
-                    text: text[split_str_offset..].to_string(),
-                    start: start + split_time,
+                    text: word.to_string(),
+                    start: start + split_time.unwrap_or(0.0),
                     end,
                 });
+            } else if let Some(Atom::WithTiming { end: last_end, .. }) = atoms.last_mut()
+                && text.chars().all(|c| self.whisper.punct_chars.contains(&c))
+            {
+                // for punctuation chars, we generate a new untimed atom for the punctuation and add the the time attributed to speech
+                // at the beginning to the previous atom
+
+                let vad_samples = &self.vad_samples[(start * self.vad_sample_rate) as usize
+                    ..(end * self.vad_sample_rate) as usize];
+                let mut seen_speech = false;
+                let split_time = vad_samples
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| {
+                        if seen_speech && **s < 0.5 {
+                            return true;
+                        }
+                        if **s > 0.5 {
+                            seen_speech = true;
+                        }
+                        false
+                    })
+                    .map(|(i, _)| i as f32 / 1500. * 30.);
+                *last_end += split_time.unwrap_or(0.0);
+
+                atoms.push(Atom::WithoutTiming { text, conf });
             } else {
                 atoms.push(Atom::WithTiming {
                     conf,
@@ -702,7 +723,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                     start,
                     end,
                 });
-            }
+            };
         }
 
         Ok(atoms)
@@ -716,7 +737,19 @@ impl<'w> WhisperTranscriptionSession<'w> {
             });
             return Ok(());
         }
-        self.atoms_left_from_last_bar.extend_from_slice(new_atoms);
+
+        for atom in new_atoms {
+            // at this point atoms with speech should be timed and whitespace and punctuation
+            // should be untimed.
+            if let Some(last_atom) = self.atoms_left_from_last_bar.last_mut()
+                && matches!(atom, Atom::WithTiming { .. })
+                && matches!(last_atom, Atom::WithTiming { .. })
+            {
+                last_atom.append_atom(atom);
+            } else {
+                self.atoms_left_from_last_bar.push(atom.clone());
+            }
+        }
 
         // we dont split after the last token in our current working set because the context after it can make
         // a difference when determening breaks.
@@ -726,6 +759,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
             .map(|a| a.text())
             .collect::<String>();
         let split = segment(self.language.as_ref().unwrap(), &text);
+
         for sentence in &split[..split.len() - 1] {
             let mut len_so_far = 0;
             let num_atoms = self
@@ -739,38 +773,140 @@ impl<'w> WhisperTranscriptionSession<'w> {
             let rest = self.atoms_left_from_last_bar.split_off(num_atoms);
             let current_bar = std::mem::replace(&mut self.atoms_left_from_last_bar, rest);
 
-            // merge tokens to words in current bar
-            let mut words_merged: Vec<Atom> = vec![];
-            for atom in current_bar {
-                if !words_merged
-                    .last()
-                    .map(|a| {
-                        a.text().ends_with(|c: char| {
-                            self.whisper.punct_chars.contains(&c) || c.is_whitespace()
-                        })
-                    })
-                    .unwrap_or(true)
-                    && !atom.text().starts_with(char::is_whitespace)
-                {
-                    words_merged.last_mut().unwrap().append_atom(&atom);
-                } else {
-                    words_merged.push(atom);
-                }
-            }
-
-            (self.on_new_bar)(WhisperBar {
+            let normalized_bar = self.normalize_atoms_to_all_have_timestamps(&WhisperBar {
                 language: self.language.as_ref().unwrap().clone(),
-                atoms: words_merged,
+                atoms: current_bar,
             });
+            (self.on_new_bar)(normalized_bar);
         }
 
         if flush {
-            (self.on_new_bar)(WhisperBar {
+            let bar = WhisperBar {
                 language: self.language.as_ref().unwrap().clone(),
                 atoms: std::mem::take(&mut self.atoms_left_from_last_bar),
-            })
+            };
+            let normalized_bar = self.normalize_atoms_to_all_have_timestamps(&bar);
+            (self.on_new_bar)(normalized_bar)
         }
         Ok(())
+    }
+
+    fn normalize_atoms_to_all_have_timestamps(&self, bar: &WhisperBar) -> WhisperBar {
+        let mut no_consequtive_untimed = vec![];
+        // merge all consecutive non-timed atoms
+        for atom in &bar.atoms {
+            match (atom, no_consequtive_untimed.last_mut()) {
+                (Atom::WithoutTiming { .. }, Some(last @ Atom::WithoutTiming { .. })) => {
+                    last.append_atom(atom)
+                }
+                _ => no_consequtive_untimed.push(atom.clone()),
+            }
+        }
+
+        // time all non-timed atoms (this removes the first and last atom)
+        let mut all_timed: Vec<_> = no_consequtive_untimed
+            .windows(3)
+            .map(|elems| {
+                let prev = &elems[0];
+                let curr = &elems[1];
+                let next = &elems[2];
+                match (prev, curr, next) {
+                    (
+                        Atom::WithTiming {
+                            end,
+                            conf_ts: conf_ts_1,
+                            ..
+                        },
+                        Atom::WithoutTiming { text, conf },
+                        Atom::WithTiming {
+                            start,
+                            conf_ts: conf_ts_2,
+                            ..
+                        },
+                    ) => Atom::WithTiming {
+                        text: text.clone(),
+                        conf: *conf,
+                        start: *end,
+                        end: *start,
+                        conf_ts: (conf_ts_1.powi(2) + conf_ts_2.powi(2)).sqrt(),
+                    },
+                    (_, Atom::WithTiming { .. }, _) => curr.clone(),
+                    (_, Atom::WithoutTiming { .. }, _) => unreachable!(),
+                }
+            })
+            .collect();
+
+        // add back first and last atom
+        // untimed atoms at beginning and end get hardcoded length
+        const HARDCODED_LEN: f32 = 0.1; // s
+        match (no_consequtive_untimed.first(), all_timed.first().cloned()) {
+            (Some(Atom::WithoutTiming { text, conf }), Some(Atom::WithTiming { start, .. })) => {
+                all_timed.insert(
+                    0,
+                    Atom::WithTiming {
+                        text: text.clone(),
+                        conf: *conf,
+                        start: start - HARDCODED_LEN,
+                        end: start,
+                        conf_ts: 0.0,
+                    },
+                );
+            }
+            (Some(with_timing @ Atom::WithTiming { .. }), _) => {
+                all_timed.insert(0, with_timing.clone());
+            }
+            _ => {
+                event!(
+                    Level::WARN,
+                    "encountered bar with only untimed tokens. filtering them out... {}",
+                    no_consequtive_untimed
+                        .iter()
+                        .map(|t| t.text())
+                        .collect::<String>(),
+                )
+            }
+        }
+        match (all_timed.last().cloned(), no_consequtive_untimed.last()) {
+            (Some(Atom::WithTiming { end, .. }), Some(Atom::WithoutTiming { text, conf })) => {
+                all_timed.push(Atom::WithTiming {
+                    text: text.clone(),
+                    conf: *conf,
+                    start: end,
+                    end: end + HARDCODED_LEN,
+                    conf_ts: 0.0,
+                });
+            }
+            (_, Some(with_timing @ Atom::WithTiming { .. })) => {
+                all_timed.push(with_timing.clone());
+            }
+            _ => {
+                event!(
+                    Level::WARN,
+                    "encountered bar with only untimed tokens. filtering them out... {}",
+                    no_consequtive_untimed
+                        .iter()
+                        .map(|t| t.text())
+                        .collect::<String>(),
+                )
+            }
+        }
+
+        // if an untimend atom would have 0 duration, merge with left
+        let mut zero_duration_merged: Vec<Atom> = vec![];
+        for atom in all_timed {
+            if let Some(last) = zero_duration_merged.last_mut()
+                && atom.duration().unwrap() < 0.001
+            {
+                last.append_atom(&atom);
+            } else {
+                zero_duration_merged.push(atom);
+            }
+        }
+
+        WhisperBar {
+            language: bar.language.clone(),
+            atoms: zero_duration_merged,
+        }
     }
 
     /// This function transcribes chunks and prepares the optionally given context for good results
@@ -1644,8 +1780,32 @@ impl Atom {
         }
     }
 
+    fn conf(&self) -> f32 {
+        match self {
+            Atom::WithTiming { conf, .. } => *conf,
+            Atom::WithoutTiming { conf, .. } => *conf,
+        }
+    }
+
+    fn duration(&self) -> Option<f32> {
+        match self {
+            Atom::WithTiming { start, end, .. } => Some(end - start),
+            Atom::WithoutTiming { .. } => None,
+        }
+    }
+
     fn append_atom(&mut self, other: &Atom) {
         match (self, other) {
+            (
+                Atom::WithoutTiming { text, conf },
+                Atom::WithoutTiming {
+                    text: other_text,
+                    conf: other_conf,
+                },
+            ) => {
+                *text += other_text;
+                *conf = (conf.powi(2) + other_conf.powi(2)).sqrt();
+            }
             (
                 Atom::WithTiming {
                     text,
@@ -1663,11 +1823,43 @@ impl Atom {
                 },
             ) => {
                 *text += other_text;
-                *conf = (*conf + *other_conf) / 2.;
+                *conf = (conf.powi(2) + other_conf.powi(2)).sqrt();
                 *end = *other_end;
-                *conf_ts = (*conf_ts + *other_conf_ts) / 2.;
+                *conf_ts = (conf_ts.powi(2) + other_conf_ts.powi(2)).sqrt();
             }
-            _ => unimplemented!(),
+            (
+                Atom::WithTiming {
+                    text,
+                    conf,
+                    start: _start,
+                    ..
+                },
+                Atom::WithoutTiming {
+                    text: other_text,
+                    conf: other_conf,
+                },
+            ) => {
+                *text += other_text;
+                *conf = (conf.powi(2) + other_conf.powi(2)).sqrt();
+            }
+            (
+                this @ Atom::WithoutTiming { .. },
+                Atom::WithTiming {
+                    text,
+                    conf,
+                    start,
+                    end,
+                    conf_ts,
+                },
+            ) => {
+                *this = Atom::WithTiming {
+                    text: this.text().to_string() + text,
+                    conf: (this.conf().powi(2) + conf.powi(2)).sqrt(),
+                    start: *start,
+                    end: *end,
+                    conf_ts: *conf_ts,
+                };
+            }
         }
     }
 }
