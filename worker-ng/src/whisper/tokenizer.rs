@@ -146,8 +146,9 @@ impl Tokenizer {
             .map_err(|e| anyhow!("{e}"))
             .map(|encoding| encoding.get_ids().iter().map(|id| *id as i64).collect())
     }
-    pub fn decode(&self, ids: &[i64]) -> Result<String> {
-        let ids_u32: Vec<_> = ids.iter().map(|v| *v as u32).collect();
+
+    pub fn decode(&self, ids: impl IntoIterator<Item = i64>) -> Result<String> {
+        let ids_u32: Vec<_> = ids.into_iter().map(|v| *v as u32).collect();
         self.tokenizer
             .decode(&ids_u32, false)
             .map_err(|e| anyhow!("{e}"))
@@ -161,6 +162,7 @@ impl Tokenizer {
             bail!("expected '{text}' to encode to one token but it encoded to {x:?}")
         }
     }
+
     pub fn decode_single(&self, id: i64) -> Result<String> {
         self.decode(&[id])
     }
@@ -214,5 +216,13 @@ impl Tokenizer {
             locked.replace(mask);
         }
         locked.as_ref().unwrap().clone()
+    }
+
+    pub fn is_special(&self, tok: i64) -> bool {
+        self
+            .decode_single(tok)
+            .unwrap()
+            .contains("<|")
+
     }
 }

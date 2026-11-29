@@ -20,7 +20,7 @@ impl Eq for Handle {}
 impl Debug for Handle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_fmt(format_args!(
-            "KVCacheKey({:X})",
+            "Handle({:X})",
             self.0.as_ref() as *const _ as usize
         ))
     }
