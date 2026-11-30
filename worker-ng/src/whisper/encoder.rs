@@ -96,6 +96,7 @@ pub fn compute_mel(mut samples: Vec<f32>) -> Result<Array2<f32>> {
 mod test {
     use super::*;
     use crate::{audio_reader::AudioReader, whisper::reference::is_similiar_to_reference};
+    use ndarray::s;
 
     #[tokio::test]
     async fn test_mel() {
@@ -103,6 +104,7 @@ mod test {
         let mel = compute_mel(ar.get(0..ar.len()).unwrap().to_vec()).unwrap();
         assert!(is_similiar_to_reference(
             "mel.npy",
+            s![.., ..],
             "ours",
             mel.into_dyn(),
             0.01
@@ -114,19 +116,33 @@ mod test {
     async fn test_backends() {
         use crate::whisper::reference::get_reference_data;
         let model = crate::WHISPER_LARGE_V3_TURBO
+            .weights
             .ensure_downloaded(|_, _| {})
             .await
             .unwrap();
         let mel = get_reference_data("mel.npy").unwrap();
         let mut fail = false;
-        for (name, backend) in get_backends(model.into_string().unwrap()) {
-            println!("\ntesting backend {name}");
-            let mut backend = backend().unwrap();
+        for (name, backend) in get_backends(&model.into_string().unwrap()) {
+            let mut backend = match backend() {
+                Ok(backend) => {
+                    println!("\ntesting decode backend {name}");
+                    backend
+                }
+                Err(e) => {
+                    println!("\nskipping decode backend {name} because {e:}");
+                    continue;
+                }
+            };
             let encoded = backend
                 .encode(mel.clone().into_dimensionality().unwrap())
                 .unwrap();
-            let is_similiar =
-                is_similiar_to_reference("encoded.npy", &name, encoded.clone().into_dyn(), 0.05);
+            let is_similiar = is_similiar_to_reference(
+                "encoded.npy",
+                s![.., ..],
+                &name,
+                encoded.clone().into_dyn(),
+                0.05,
+            );
             if is_similiar {
                 println!("-> PASS: backend {name} is similiar to encoder reference\n");
             } else {

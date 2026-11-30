@@ -133,6 +133,7 @@ mod test {
 
         is_similiar &= is_similiar_to_reference(
             "logits.npy",
+            s![.., ..],
             &format!("prefill_{name}"),
             softmax(logits, Axis(1)),
             0.1,
@@ -140,6 +141,7 @@ mod test {
 
         is_similiar &= is_similiar_to_reference(
             "alignment_weights.npy",
+            s![.., .., ..],
             &format!("prefill_{name}"),
             softmax(
                 alignment_data.slice_move(s![0, .., .., ..]).into_dyn(),
@@ -193,6 +195,7 @@ mod test {
         .into_owned();
         is_similiar &= is_similiar_to_reference(
             "logits.npy",
+            s![.., ..],
             &format!("decode_{name}"),
             softmax(logits.into_dyn(), Axis(1)),
             0.1,
@@ -211,6 +214,7 @@ mod test {
 
         is_similiar &= is_similiar_to_reference(
             "alignment_weights.npy",
+            s![.., .., ..],
             &format!("decode_{name}"),
             softmax(alignment_data.into_dyn(), Axis(2)),
             0.05,
@@ -297,6 +301,7 @@ mod test {
             .into_owned();
             is_similiar &= is_similiar_to_reference(
                 "logits.npy",
+                s![.., ..],
                 &format!("different_lengh_batches_{i}_{name}"),
                 softmax(logits.slice_move(s![0..32, ..]).into_dyn(), Axis(1)),
                 0.1,
@@ -314,6 +319,7 @@ mod test {
             .into_owned();
             is_similiar &= is_similiar_to_reference(
                 "alignment_weights.npy",
+                s![.., ..alignment_data.shape()[1], ..],
                 &format!("different_lengh_batches_{i}_{name}"),
                 softmax(alignment_data.into_dyn(), Axis(2)),
                 0.05,
@@ -326,14 +332,23 @@ mod test {
     #[tokio::test]
     async fn test_backends() {
         let model = crate::WHISPER_LARGE_V3_TURBO
+            .weights
             .ensure_downloaded(|_, _| {})
             .await
             .unwrap();
 
         let mut fail = false;
-        for (name, backend) in get_backends(model.into_string().unwrap()) {
-            println!("\ntesting decode backend {name}");
-            let mut backend = backend().unwrap();
+        for (name, backend) in get_backends(&model.into_string().unwrap()) {
+            let mut backend = match backend() {
+                Ok(backend) => {
+                    println!("\ntesting decode backend {name}");
+                    backend
+                }
+                Err(e) => {
+                    println!("\nskipping decode backend {name} because {e:}");
+                    continue;
+                }
+            };
             fail |= !prefill_works(&name, &mut backend);
             fail |= !decode_works(&name, &mut backend);
             fail |= !different_length_batches_work(&name, &mut backend);

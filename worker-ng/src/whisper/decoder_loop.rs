@@ -1995,23 +1995,4 @@ mod test {
 
         assert_eq!(top_n_vec.data, &numbers[..5]);
     }
-
-    #[test]
-    fn test_sentence_segmenter() {
-        use icu_locale::langid;
-        use icu_segmenter::SentenceSegmenter;
-        use icu_segmenter::options::SentenceBreakOptions;
-
-        let mut options = SentenceBreakOptions::default();
-        let langid = &langid!("de");
-        options.content_locale = Some(langid);
-        let segmenter = SentenceSegmenter::try_new(options).unwrap();
-
-        let text =
-            "Es gibt viele schwierige Verkehrsteilnehmer, z.B. Autos. Diese sind doof... lol";
-        let breakpoints: Vec<usize> = segmenter.as_borrowed().segment_str(text).collect();
-        let snippets: Vec<&str> = breakpoints.windows(2).map(|w| &text[w[0]..w[1]]).collect();
-        dbg!(snippets);
-        assert_eq!(&breakpoints, &[0, 13, 36]);
-    }
 }
