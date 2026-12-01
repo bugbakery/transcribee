@@ -5,11 +5,11 @@
 
 use crate::backends::onnx::ORT_RUNTIME;
 use anyhow::Result;
-use ndarray::{Array2, Array3, Array4};
+use ndarray::{Array2, Array4};
 use std::{any::Any, sync::Arc};
 use ort::AsPointer;
 
-pub type TokenLogits = Array3<f32>; // [batch, seq, tokens]
+pub type TokenLogits = Array2<f32>; // [batch, tokens]
 pub type AlignmentData = Array4<f32>; // [batch, heads, tokens, encoder_frames]
 pub type DynWhisperDecoderBackend = Box<dyn WhisperDecoderBackend + Send>;
 pub type WhisperDecoderBackendFactory = Box<dyn Fn() -> Result<DynWhisperDecoderBackend>>;
@@ -26,7 +26,6 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
         }};
     }
 
-    #[rustfmt::skip]
     let mut backends: Vec<(String, WhisperDecoderBackendFactory)> = vec![];
 
     #[cfg(feature = "backend-onnxruntime")]
@@ -137,8 +136,8 @@ pub trait WhisperDecoderBackend {
     ) -> Result<SequenceHandle>;
 
     /// Run a single forward pass of the decoder.
-    /// Returns the probabilities for the next token with shape [batch_size, new_tokens, 51866]
-    /// and the alignment data with shape [batch, heads, tokens, encoder_frames]
+    /// Returns the probabilities for the next token with shape [batch_size, 51866]
+    /// and the alignment data with shape [batch, heads, new_tokens, encoder_frames]
     fn forward(
         &mut self,
         inputs: &[(AudioChunkHandle, SequenceHandle)],
@@ -152,7 +151,7 @@ mod test {
         math::softmax,
         reference::{get_reference_data, is_similiar_to_reference},
     };
-    use ndarray::{Axis, concatenate, s};
+    use ndarray::{Axis, NewAxis, concatenate, s};
 
     fn prefill_works(name: &str, backend: &mut DynWhisperDecoderBackend) -> bool {
         let encoded: Array2<f32> = get_reference_data("encoded.npy")
@@ -166,21 +165,20 @@ mod test {
         let tokens: Vec<i64> = get_reference_data("tokens.npy")
             .unwrap()
             .into_iter()
+            .take(32)
             .map(|t| t as i64)
             .collect();
         let sequence = backend.register_sequence(&tokens);
         let (logits, alignment_data) = backend
             .forward(&[(audio_chunk.clone(), sequence.clone())])
             .unwrap();
-        let logits = logits
-            .slice(s![0, 0..logits.shape()[1] - 1, ..])
-            .into_dyn()
-            .into_owned();
+        let logits = logits.into_dyn().into_owned();
 
         let mut is_similiar = true;
 
         is_similiar &= is_similiar_to_reference(
             "logits.npy",
+            s![31.., ..],
             &format!("prefill_{name}"),
             softmax(logits, Axis(1)),
             0.1,
@@ -188,6 +186,7 @@ mod test {
 
         is_similiar &= is_similiar_to_reference(
             "alignment_weights.npy",
+            s![.., ..32, ..],
             &format!("prefill_{name}"),
             softmax(
                 alignment_data.slice_move(s![0, .., .., ..]).into_dyn(),
@@ -225,7 +224,7 @@ mod test {
             let (logits, alignment_data) = backend
                 .forward(&[(audio_chunk.clone(), sequence.as_ref().unwrap().clone())])
                 .unwrap();
-            logits_vec.push(logits);
+            logits_vec.push(logits.slice_move(s![.., ..]));
             alignment_data_vec.push(alignment_data);
         }
         logits_vec.pop();
@@ -234,7 +233,10 @@ mod test {
 
         let logits = concatenate(
             Axis(1),
-            &logits_vec.iter().map(|x| x.view()).collect::<Vec<_>>(),
+            &logits_vec
+                .iter()
+                .map(|x| x.view().insert_axis(Axis(1)))
+                .collect::<Vec<_>>(),
         )
         .unwrap()
         .slice(s![0, .., ..])
@@ -285,24 +287,19 @@ mod test {
         let start_lengths = vec![1usize, 5];
         let mut sequences: Vec<_> = start_lengths
             .iter()
-            .map(|&len| backend.register_sequence(&reference_tokens[0..len]))
+            .map(|&len| backend.register_sequence(&reference_tokens[..len]))
             .collect();
         let mut logit_vecs = vec![vec![]; sequences.len()];
         let mut alignment_vecs = vec![vec![]; sequences.len()];
         for round in 0.. {
             let mut input_idx = vec![];
-            if round == 0 {
-                input_idx.extend_from_slice(&[0, 1]);
-            } else {
-                for (s_idx, s) in sequences.iter_mut().enumerate() {
-                    let sequence_length = round + start_lengths[s_idx];
-                    if sequence_length < reference_tokens.len() {
-                        let token: i64 = reference_tokens[sequence_length];
-                        *s = backend.append_token_to_sequence(&s, token as i64).unwrap();
-                        input_idx.push(s_idx);
-                    }
+            for (s_idx, s) in sequences.iter_mut().enumerate() {
+                let sequence_length = round + start_lengths[s_idx];
+                if sequence_length < reference_tokens.len() {
+                    input_idx.push(s_idx);
                 }
             }
+
             if input_idx.is_empty() {
                 break;
             }
@@ -314,22 +311,25 @@ mod test {
             let (logits, alignment_data) = backend.forward(&inputs).unwrap();
 
             for (i, sequence_idx) in input_idx.into_iter().enumerate() {
+                logit_vecs[sequence_idx].push(logits.slice(s![i..i + 1, NewAxis, ..]).to_owned());
+
                 if round == 0 {
                     // we are in prefill and need to check how much of the result we add for each sequence in the batch
-                    logit_vecs[sequence_idx].push(
-                        logits
-                            .slice(s![i..i + 1, 0..start_lengths[sequence_idx], ..])
+                    alignment_vecs[sequence_idx].push(
+                        alignment_data
+                            .slice(s![i..i + 1, .., 0..start_lengths[sequence_idx], ..])
                             .to_owned(),
                     );
-                    alignment_vecs[sequence_idx]
-                        .push(alignment_data.slice(s![i..i + 1, .., 0..1, ..]).to_owned());
                 } else {
                     // we extrude one token at a time and just unconditionally take the only token extruded
-                    assert_eq!(logits.shape()[1], 1);
-                    logit_vecs[sequence_idx].push(logits.slice(s![i..i + 1, 0..1, ..]).to_owned());
                     alignment_vecs[sequence_idx]
                         .push(alignment_data.slice(s![i..i + 1, .., 0..1, ..]).to_owned());
                 }
+                let sequence_length = round + start_lengths[sequence_idx];
+                let token: i64 = reference_tokens[sequence_length];
+                sequences[sequence_idx] = backend
+                    .append_token_to_sequence(&sequences[sequence_idx], token as i64)
+                    .unwrap();
             }
         }
 
@@ -345,8 +345,9 @@ mod test {
             .into_owned();
             is_similiar &= is_similiar_to_reference(
                 "logits.npy",
+                s![32 - logits.shape()[0].., ..],
                 &format!("different_lengh_batches_{i}_{name}"),
-                softmax(logits.slice_move(s![0..32, ..]).into_dyn(), Axis(1)),
+                softmax(logits.into_dyn(), Axis(1)),
                 0.1,
             );
 
@@ -362,6 +363,7 @@ mod test {
             .into_owned();
             is_similiar &= is_similiar_to_reference(
                 "alignment_weights.npy",
+                s![.., ..32, ..],
                 &format!("different_lengh_batches_{i}_{name}"),
                 softmax(alignment_data.into_dyn(), Axis(2)),
                 0.05,

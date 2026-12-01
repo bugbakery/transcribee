@@ -7,23 +7,6 @@ use tokio::spawn;
 use tracing::{Level, event};
 
 pub async fn benchmark_whisper(model_files: &WhisperModelFiles) -> Result<()> {
-    for (name, backend) in encoder::get_backends(&model_files.weights.assume_downloaded()) {
-        let mut backend = match backend() {
-            Ok(backend) => backend,
-            Err(e) => {
-                event!(Level::WARN, "could not construct backend {name}: {e:?}");
-                continue;
-            }
-        };
-        println!("benchmarking encoder {}...", name);
-        let (min, mean, max) = benchmark(10, || {
-            let dummy_data = Array2::zeros((128, 3000));
-            backend.encode(dummy_data).unwrap();
-        });
-        println!("-> encode() min={min} mean={mean} max={max}");
-        report_benchmark_result(&name, "encode", mean).await?;
-    }
-
     for (name, backend) in decoder::get_backends(&model_files.weights.assume_downloaded()) {
         let mut backend = match backend() {
             Ok(backend) => backend,
@@ -34,7 +17,7 @@ pub async fn benchmark_whisper(model_files: &WhisperModelFiles) -> Result<()> {
         };
         println!("benchmarking decoder {}...", name);
         let mut chunk = None;
-        let (min, mean, max) = benchmark(10, || {
+        let (min, mean, max) = benchmark(1, || {
             let dummy_data = Array2::zeros((1500, 1280));
             chunk = Some(
                 backend
@@ -45,10 +28,10 @@ pub async fn benchmark_whisper(model_files: &WhisperModelFiles) -> Result<()> {
         println!("-> register_encoded_audio_chunks \t min={min:.1} mean={mean:.1} max={max:.1}");
         report_benchmark_result(&name, "register_encoded_audio_chunks", mean).await?;
         let chunk = chunk.unwrap().remove(0);
-        for batch in [1, 2, 3, 4] {
-            for len in [100, 200] {
+        for batch in [7 * 10] {
+            for len in [100] {
                 let seq = backend.register_sequence(&vec![0i64; len]);
-                let (min, mean, max) = benchmark(10, || {
+                let (min, mean, max) = benchmark(1, || {
                     backend
                         .forward(&vec![(chunk.clone(), seq.clone()); batch])
                         .unwrap();
@@ -63,32 +46,6 @@ pub async fn benchmark_whisper(model_files: &WhisperModelFiles) -> Result<()> {
                 )
                 .await?;
             }
-        }
-
-        for batch in [1, 5, 10, 20] {
-            let mut seq = backend.register_sequence(&vec![0i64; 100]);
-            let (min, mean, max) = benchmark_with_setup(10, || {
-                backend
-                    .forward(&vec![(chunk.clone(), seq.clone()); 1])
-                    .unwrap();
-                let start = Instant::now();
-                for _ in 0..10 {
-                    seq = backend.append_token_to_sequence(&seq, 0).unwrap();
-                    backend
-                        .forward(&vec![(chunk.clone(), seq.clone()); batch])
-                        .unwrap();
-                }
-                start.elapsed().as_secs_f32()
-            });
-            println!(
-                "-> decode 10 tokens batch {batch} (context=100) \t\t min={min:.1} mean={mean:.1} max={max:.1}"
-            );
-            report_benchmark_result(
-                &name,
-                &format!("decode 10 tokens batch {batch} (context=100)"),
-                mean,
-            )
-            .await?;
         }
     }
 
@@ -170,7 +127,7 @@ fn benchmark_with_setup(n: usize, mut work: impl FnMut() -> f32) -> (f32, f32, f
             time
         })
         .collect();
-    times.remove(0); // first run is warmup
+    //times.remove(0); // first run is warmup
     let min = *times.iter().min_by(|a, b| a.total_cmp(b)).unwrap();
     let mean = times.iter().sum::<f32>() / times.len() as f32;
     let max = *times.iter().max_by(|a, b| a.total_cmp(b)).unwrap();
