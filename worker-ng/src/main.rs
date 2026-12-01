@@ -1,5 +1,3 @@
-extern crate blas_src;
-
 use crate::audio_reader::AudioReader;
 use crate::benchmark::{benchmark_whisper, get_system_string};
 use crate::transcribee_worker::run_worker;

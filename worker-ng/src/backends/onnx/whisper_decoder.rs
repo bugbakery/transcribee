@@ -2,8 +2,9 @@
 
 use super::{ORT_RUNTIME, ensure_with_cpu};
 use crate::whisper::{
+    handle::Handle,
     decoder::{
-        AlignmentData, AudioChunkHandle, SequenceHandle, WhisperDecoderBackend,
+        AlignmentData, AudioChunkHandle, SequenceHandle, TokenLogits, WhisperDecoderBackend,
     },
 };
 use crate::safetensors_reader::SafetensorsFile;
