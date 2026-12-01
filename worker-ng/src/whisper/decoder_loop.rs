@@ -1132,12 +1132,8 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 let result_base = result_idx;
                 for (canidate_idx, (_, sequence_data)) in  chunk.beam.iter().enumerate() {
                     let last_token_idx = if i == 0 { sequence_data.len() - 1 } else { 0 };
-
-                    let mut result_slice = self
-                        .whisper
-                        .decoder
-                        .get_token_probs(result_idx, last_token_idx)
-                        + &mask;
+                    let mut result_slice =
+                        result.slice(s![result_idx, ..]).to_owned();
                     if sequence_data.tokens_since_last_punct
                         > self.whisper.nudge_towards_punct_delay
                     {
@@ -1449,7 +1445,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
         Ok((0..len)
             .map(|b| {
                 let distribution = softmax(
-                    self.whisper.decoder.get_token_probs(b, 0) + mask.view().into_dyn(),
+                    logits.slice(s![b, ..]).to_owned() + mask.clone().into_dyn(),
                     Axis(0),
                 );
                 let mut with_prob: Vec<(&str, f32)> = language_tokens
@@ -1534,8 +1530,8 @@ impl AtomTiming {
     fn merge_timings(a: &Option<AtomTiming>, b: &Option<AtomTiming>) -> Option<AtomTiming> {
         match (a, b) {
             (None, None) => None,
-            (None, t @ Some(..)) => t.clone(),
-            (t @ Some(..), None) => t.clone(),
+            (None, t @ Some(..)) => *t,
+            (t @ Some(..), None) => *t,
             (Some(a), Some(b)) => Some(AtomTiming {
                 start: a.start,
                 end: b.end,

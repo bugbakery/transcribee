@@ -192,6 +192,12 @@ impl WhisperDecoderBackend for WhisperDecoderOrt {
                 }
             }
             binding.bind_input("input_ids", &Tensor::from_array(input_ids)?)?;
+            binding.bind_input(
+                "output_idx",
+                &Tensor::from_array(Array1::from_iter(
+                    inputs.iter().map(|(_, seq)| seq.tokens.len() as i64 - 1),
+                ))?,
+            )?;
 
             // the self_attn mask is added (not multiplied) onto the raw logits before the softmax
             // thus negative infinity means masked and 0 is the noop
@@ -244,6 +250,10 @@ impl WhisperDecoderBackend for WhisperDecoderOrt {
                         };
                 }
             }
+            binding.bind_input(
+                "output_idx",
+                &Tensor::from_array(Array1::from_vec(vec![0i64; batch_size]))?,
+            )?;
             binding.bind_input("self_attn_mask", &Tensor::from_array(self_attn_mask)?)?;
         }
 
@@ -257,7 +267,7 @@ impl WhisperDecoderBackend for WhisperDecoderOrt {
             .context("running the decoder onnx model failed")?;
 
         let logits = outputs["logits"].try_extract_array::<f32>()?; // [batch_size, seq_len, 51866]
-        let logits = logits.into_dimensionality().unwrap().into_owned();
+        let logits: Array2<f32> = logits.into_dimensionality().unwrap().into_owned();
         let alignment_heads = outputs["alignment_heads"].try_extract_array::<f32>()?; // [batch_size, 6, seq_len, 1280]
         let alignment_heads = alignment_heads.into_dimensionality().unwrap().into_owned();
 
@@ -266,7 +276,12 @@ impl WhisperDecoderBackend for WhisperDecoderOrt {
             let seq_len = if is_prefill { seq.tokens.len() } else { 1 };
 
             let entry_validity = if is_prefill {
-                (0..logits.shape()[1])
+                let max_sequence_len = inputs
+                    .iter()
+                    .map(|(_, seq)| seq.tokens.len())
+                    .max()
+                    .unwrap();
+                (0..max_sequence_len)
                     .map(|i| i < seq_len)
                     .collect::<Vec<bool>>()
             } else {
