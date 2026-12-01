@@ -90,6 +90,16 @@ impl SequenceData {
         */
     }
 
+    /// returns all context tokens, with and without overlap,
+    /// but not including the start of transcript sequence and not the primer
+    pub fn context_token_data(&self) -> impl Iterator<Item=&TokenData> {
+        self.non_overlap_context.iter().chain(self.overlap_context.iter())
+    }
+
+    pub fn context_tokens(&self) -> impl Iterator<Item=&i64> {
+        self.context_token_data().map(|v| v.token)
+    }
+
     pub fn decoded_token_data(&self) -> impl Iterator<Item=&TokenData> {
         self.decoded.iter()
     }
@@ -380,6 +390,43 @@ impl SequenceData {
     //     }
     // }
     */
+
+
+    pub fn combine_decoded(
+        &self,
+        end_sequence_data: &Self,
+        offset_decoded_until_self: usize,
+        offset_decoded_start_in_end: usize,
+    ) -> Self {
+        todo!()
+                    // let len_before = with_context.len() as i64;
+                    // let mut frankensteined_bar = with_context.with_x_tokens_removed_from_end(
+                    //     with_context.len() - join_point.offset_in_with_context,
+                    //     false,
+                    // );
+                    // frankensteined_bar
+                    //     .tokens
+                    //     .extend_from_slice(&match_without_context.tokens[without_context_start..]);
+                    // frankensteined_bar
+                    //     .logprobs
+                    //     .extend_from_slice(&match_without_context.logprobs[without_context_start..]);
+                    // for x in &match_without_context
+                    //     .alignment_data
+                    //     .to_vec(without_context_start)
+                    // {
+                    //     frankensteined_bar.alignment_data =
+                    //         frankensteined_bar.alignment_data.with_element(x.clone());
+                    // }
+                    // frankensteined_bar.new_tokens = (frankensteined_bar.new_tokens as i64
+                    //     + (frankensteined_bar.len() as i64 - len_before))
+                    //     as usize;
+                    // assert_eq!(
+                    //     frankensteined_bar.alignment_data.len(),
+                    //     frankensteined_bar.len()
+                    // );
+
+    }
+
 }
 
 impl Debug for SequenceData {

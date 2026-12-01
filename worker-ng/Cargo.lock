@@ -7999,6 +7999,7 @@ dependencies = [
  "futures",
  "half",
  "indicatif",
+ "itertools 0.15.0",
  "json",
  "mlx-rs",
  "ndarray 0.17.2",

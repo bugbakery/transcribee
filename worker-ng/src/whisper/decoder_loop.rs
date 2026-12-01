@@ -6,7 +6,11 @@
 //!
 //! One of the important techniques employed here is [beam search](https://en.wikipedia.org/wiki/File:Beam_search.gif)
 //! Here we call the set of all explored canidates a "beam". And each option in a beam a "canidate".
-
+//!
+//! Furthermore, this uses the concept of a transcription restart chunk. Every nth chunk is a transcription restart chunk.
+//! All chunks transcribed after this one use the transcription result of this nth chunk when transcribed without any context itself as their context.
+//! Finally, this chunk gets transcribed a second time, where the context from chunk before is included and the result
+//! of both of these transcriptions is combined into (hopefully) a coherent transcript.
 use super::decoder::DynWhisperDecoderBackend;
 use super::decoder::{AudioChunkHandle, SequenceHandle};
 use super::encoder::{DynWhisperEncoderBackend, compute_mel};
@@ -437,219 +441,143 @@ impl<'w> WhisperTranscriptionSession<'w> {
         Ok(self.encoded_chunks[chunk_idx].as_ref().unwrap().clone())
     }
 
+    /// This function selects which canidate of the current beam,
+    /// based on the information of how transcription proceeded in the next chunk.
+    /// If we are in a chunk that is transcribed twice
+    /// (once with context and once without, which is done for "transcription restart chunks")
+    /// We first try to find a canidate among the chunks with context, that has equal ending to the
+    /// chunk without context, that got used for the next chunk.
+    /// If there is no such canidate, we try to combine the best canidate of the chunk with context
+    /// and the chunk without context, in a way that maximizes the overlap (longest common substring)
+    /// among the decoded tokens of them.
+    ///
+    /// This function expects all canidates in the next beam to have the same prompt / predecessor chunk.
     #[instrument(level = Level::TRACE, skip_all)]
     fn select_transcribed_chunk(
         &mut self,
         chunk_idx: usize,
-        chunk: &Vec<SequenceData>,
-        chunk_without_context: Option<&Vec<SequenceData>>,
-        next_chunk: Option<&Vec<SequenceData>>,
+        beam_with_context: &Vec<SequenceData>,
+        beam_without_context: Option<&Vec<SequenceData>>,
+        next_beam: Option<&Vec<SequenceData>>,
     ) -> Result<SequenceData> {
-        let sequence_data = if let Some(next_chunk) = next_chunk {
-            let next_prompts: Vec<_> = next_chunk
-                .iter()
-                .map(|seq| {
-                    let prompt = &seq.tokens[..seq.tokens.len() - seq.new_tokens];
-                    let prompt = if prompt.starts_with(&self.whisper.startofprev_sequence) {
-                        &prompt[self.whisper.startofprev_sequence.len()..]
-                    } else {
-                        prompt
-                    };
-                    let prompt_without_special: Vec<i64> = prompt
-                        .iter()
-                        .cloned()
-                        .filter(|t| {
-                            !self
-                                .whisper
-                                .tokenizer
-                                .decode_single(*t)
-                                .unwrap()
-                                .contains("<|")
-                        })
-                        .collect();
-                    prompt_without_special
-                })
-                .collect();
+        if let Some(next_beam) = next_beam {
+            let best_next_canidate = next_beam.max_by(|a, b| {
+                b.logprob_sum_normalized().total_cmp(&a.logprob_sum_normalized())
+            }).unwrap();
 
-            // that all prompts are the same (we enforce this at the end of a bar)
-            assert!(next_prompts.iter().all(|prompt| prompt == &next_prompts[0]));
-
-            let next_prompt = &next_prompts[0];
-
+            let context_tokens = best_next_canidate.context_tokens().to_vec();
             event!(
                 Level::DEBUG,
                 chunk_idx,
                 "next_prompt: {}",
-                self.whisper.tokenizer.decode(next_prompt)?
+                self.whisper.tokenizer.decode(&context_tokens)?
             );
 
             event!(Level::DEBUG, chunk_idx, "options:");
-            for seq in chunk {
+            for canidate in beam_with_context {
                 event!(
                     Level::DEBUG,
                     chunk_idx,
                     "\t{}",
-                    self.whisper.tokenizer.decode(&seq.tokens)?
+                    self.whisper.tokenizer.decode(canidate.all_tokens())?
                 );
             }
 
-            let exact_match = chunk.iter().find(|seq| seq.tokens.ends_with(next_prompt));
+            // we sort the beam with context here,
+            // so that greedily picking the first result from
+            // a .find(...) always gives the canidate with highest logprob_sum_normalized()
+            beam_with_context.sort_by(|a, b| {
+                b.logprob_sum_normalized().total_cmp(&a.logprob_sum_normalized())
+            });
+
+            let exact_match = beam_with_context.iter().find(|canidate| canidate.decoded_tokens().to_vec().ends_with(context_tokens));
             if let Some(exact_match) = exact_match {
-                exact_match.clone()
+                Ok(exact_match.clone())
             } else {
-                event!(Level::DEBUG, chunk_idx, "options without context:");
-                for seq in chunk_without_context.unwrap() {
-                    event!(
-                        Level::DEBUG,
-                        chunk_idx,
-                        "\t{}",
-                        self.whisper.tokenizer.decode(&seq.tokens)?
-                    );
-                }
+                let canidate_without_context_used = beam_without_context.find(|canidate| {
+                    canidate.handle() == best_next_canidate.parent_handle()
+                }).expect("huh? dazed and confused");
+
+                event!(Level::DEBUG, chunk_idx, "canidate without context used in next chunk:");
+                event!(
+                    Level::DEBUG,
+                    chunk_idx,
+                    "\t{}",
+                    self.whisper.tokenizer.decode(canidate_without_context_used.all_tokens())?
+                );
 
                 event!(
                     Level::WARN,
                     chunk_idx,
-                    "The transcription with context did not fit the next bar. Frankensteining together a new bar that fits..."
+                    "The transcription with context did not match the next bar. Frankensteining together a new bar that matches... in some way..."
                 );
-                let match_without_context: &SequenceData = chunk_without_context
-                    .unwrap()
-                    .iter()
-                    .find(|seq| seq.tokens.ends_with(next_prompt))
-                    .unwrap();
-                let with_context = chunk[0].only_new_tokens();
-                struct PossibleJoinPoint {
-                    offset_in_with_context: usize,
-                    prompt_offset: usize,
-                    overlap_len: usize,
-                }
-                let mut possible_join_points: Vec<PossibleJoinPoint> = vec![];
-                for end_peel in 0..next_prompt.len().div_ceil(2) {
-                    let next_prompt = &next_prompt[..next_prompt.len() - end_peel];
-                    for prompt_offset in 0..next_prompt.len() {
-                        let try_prompt = &next_prompt[prompt_offset..];
-                        if let Some(offset_in_with_context) = with_context
-                            .tokens
-                            .windows(try_prompt.len())
-                            .position(|window| window == try_prompt)
-                        {
-                            if with_context.tokens.len() > offset_in_with_context
-                                && with_context.tokens[offset_in_with_context + 1..]
-                                    .windows(try_prompt.len())
-                                    .position(|window| window == try_prompt)
-                                    .is_some()
-                            {
-                                // the match is not unique, dont strip any further
-                                break;
-                            }
+                let best_canidate_with_context = beam_with_context[0];
+                event!(Level::DEBUG, chunk_idx, "canidate with context used for frankensteining:");
+                event!(
+                    Level::DEBUG,
+                    chunk_idx,
+                    "\t{}",
+                    self.whisper.tokenizer.decode(best_canidate_with_context.all_tokens())?
+                );
 
-                            possible_join_points.push(PossibleJoinPoint {
-                                offset_in_with_context,
-                                prompt_offset,
-                                overlap_len: try_prompt.len(),
-                            });
-                        }
-                    }
-                }
-                possible_join_points.sort_by_key(|x| x.overlap_len);
-                let join_point = if let Some(p) = possible_join_points.last() {
-                    p
-                } else {
+                let (offset_in_with_context, offset_in_without_context, overlap_len) =
+                    util::longest_common_substring(
+                        best_canidate_with_context.decoded_tokens(),
+                        canidate_without_context_used.decoded_tokens()
+                    );
+
+                let overlap_str = self.whisper.tokenizer.decode(
+                    best_canidate_with_context.decoded_tokens().skip(offset_in_with_context).take(overlap_len),
+                ).unwrap();
+
+                event!(
+                    Level::INFO,
+                    chunk_idx,
+                    "Found overlap with len {overlap_len}: {overlap_str}",
+                );
+
+
+                // this is a magic fudge factor to determine if the overlap is kind of shit
+                // If this is the case, we just take the full bar with context
+                if overlap_str.len() < 4 {
                     event!(
                         Level::ERROR,
                         chunk_idx,
                         "could not fit bars together. this _will_ cause an artifact (taking bar with context)",
                     );
-                    &PossibleJoinPoint {
-                        offset_in_with_context: with_context.tokens.len(),
-                        prompt_offset: next_prompt.len(),
-                        overlap_len: 0,
+
+                    Ok(best_canidate_with_context)
+                } else {
+                    if join_point.overlap_len < 5 {
+                        event!(
+                            Level::WARN,
+                            chunk_idx,
+                            "overlap in gluing bars together is very small {} tokens. the result might be wrong",
+                            join_point.overlap_len
+                        );
                     }
-                };
 
-                if join_point.overlap_len < 5 {
                     event!(
-                        Level::WARN,
+                        Level::INFO,
                         chunk_idx,
-                        "overlap in gluing bars together is very small {} tokens. the result might be wrong",
-                        join_point.overlap_len
+                        "offset_in_with_context={}, offset_in_without_context={}, overlap_len={}",
+                        offset_in_with_context,
+                        prompt_in_without_context,
+                        overlap_len
                     );
+
+                    let frankensteined_bar = best_canidate_with_context.combine_decoded(
+                        canidate_without_context_used,
+                        offset_in_with_context,
+                        offset_in_without_context,
+                        overlap_len
+                    );
+                    Ok(frankensteined_bar)
                 }
-                event!(
-                    Level::INFO,
-                    chunk_idx,
-                    "offset_in_with_context={}, prompt_offset={}, overlap_len={}",
-                    join_point.offset_in_with_context,
-                    join_point.prompt_offset,
-                    join_point.overlap_len
-                );
-
-                event!(
-                    Level::DEBUG,
-                    chunk_idx,
-                    "from with context: {}",
-                    self.whisper
-                        .tokenizer
-                        .decode(&with_context.tokens[..join_point.offset_in_with_context])
-                        .unwrap()
-                );
-                let without_context_start =
-                    match_without_context.len() + join_point.prompt_offset - next_prompt.len();
-                event!(
-                    Level::DEBUG,
-                    chunk_idx,
-                    "overlap: {}",
-                    self.whisper
-                        .tokenizer
-                        .decode(
-                            &match_without_context.tokens[without_context_start
-                                ..without_context_start + join_point.overlap_len]
-                        )
-                        .unwrap()
-                );
-                event!(
-                    Level::DEBUG,
-                    chunk_idx,
-                    "from without context: {}",
-                    self.whisper
-                        .tokenizer
-                        .decode(&match_without_context.tokens[without_context_start..])
-                        .unwrap()
-                );
-
-                let len_before = with_context.len() as i64;
-                let mut frankensteined_bar = with_context.with_x_tokens_removed_from_end(
-                    with_context.len() - join_point.offset_in_with_context,
-                    false,
-                );
-                frankensteined_bar
-                    .tokens
-                    .extend_from_slice(&match_without_context.tokens[without_context_start..]);
-                frankensteined_bar
-                    .logprobs
-                    .extend_from_slice(&match_without_context.logprobs[without_context_start..]);
-                for x in &match_without_context
-                    .alignment_data
-                    .to_vec(without_context_start)
-                {
-                    frankensteined_bar.alignment_data =
-                        frankensteined_bar.alignment_data.with_element(x.clone());
-                }
-                frankensteined_bar.new_tokens = (frankensteined_bar.new_tokens as i64
-                    + (frankensteined_bar.len() as i64 - len_before))
-                    as usize;
-                assert_eq!(
-                    frankensteined_bar.alignment_data.len(),
-                    frankensteined_bar.len()
-                );
-
-                frankensteined_bar
             }
         } else {
-            chunk[0].clone()
-        };
-
-        Ok(sequence_data)
+            Ok(best_canidate_with_context)
+        }
     }
 
     #[instrument(level = Level::TRACE, skip_all)]
@@ -1576,99 +1504,6 @@ impl<T> TopNVec<T> {
                 self.max = score;
             }
         }
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct SequenceData {
-    tokens: Vec<i64>,
-    logprobs: Vec<f32>,
-    naive_token_times: Vec<f32>, // tend to be too low, used to check if transcription is stuck in a loop
-    eot_prob: Vec<f32>,
-    alignment_data: TreeList<Array2<f32>>, // [heads, audio_len],
-    new_tokens: usize,
-    tokens_since_last_punct: usize,
-}
-impl SequenceData {
-    pub fn len(&self) -> usize {
-        assert_eq!(self.tokens.len(), self.logprobs.len());
-        self.tokens.len()
-    }
-
-    pub fn logprob_sum(&self) -> f32 {
-        self.logprobs.iter().sum()
-    }
-
-    pub fn logprob_sum_normalized(&self) -> f32 {
-        self.logprob_sum() / self.len() as f32
-    }
-
-    pub fn logprob_sum_normalized_new_tokens(&self) -> f32 {
-        self.logprobs[self.logprobs.len() - self.new_tokens..]
-            .iter()
-            .sum::<f32>()
-            / self.new_tokens as f32
-    }
-
-    pub fn alignment_data_concatenated(&self, context_tokens_skip: usize) -> Array3<f32> {
-        let alignment_datas = self.alignment_data.to_vec(context_tokens_skip);
-
-        if alignment_datas.is_empty() {
-            Array3::zeros((0, 6, 1500))
-        } else {
-            stack(
-                Axis(0),
-                &alignment_datas.iter().map(|x| x.view()).collect::<Vec<_>>(),
-            )
-            .unwrap()
-            .into_owned()
-        }
-    }
-
-    fn with_x_tokens_removed_from_end(
-        &self,
-        x: usize,
-        keep_one_more_alignment_data_entry: bool,
-    ) -> Self {
-        SequenceData {
-            tokens: self.tokens[..self.tokens.len() - x].to_vec(),
-            logprobs: self.logprobs[..self.logprobs.len() - x].to_vec(),
-            naive_token_times: self.naive_token_times[..self.naive_token_times.len() - x].to_vec(),
-            eot_prob: self.eot_prob[..self.eot_prob.len().saturating_sub(x)].to_vec(),
-            alignment_data: self.alignment_data.with_elements_removed_from_end(
-                x - if keep_one_more_alignment_data_entry {
-                    1
-                } else {
-                    0
-                },
-            ),
-            new_tokens: self.new_tokens.saturating_sub(x),
-            tokens_since_last_punct: self.tokens_since_last_punct.saturating_sub(x),
-        }
-    }
-
-    fn only_new_tokens(
-        &self
-    ) -> Self {
-        let cut = self.tokens.len() - self.new_tokens;
-        SequenceData {
-            tokens: self.tokens[cut..].to_vec(),
-            logprobs: self.logprobs[cut..].to_vec(),
-            naive_token_times: self.naive_token_times[self.naive_token_times.len().saturating_sub(self.new_tokens)..].to_vec(),
-            eot_prob: self.eot_prob[self.eot_prob.len().saturating_sub(self.new_tokens)..].to_vec(),
-            alignment_data: self.alignment_data.with_elements_removed_from_start(self.alignment_data.len().saturating_sub(self.new_tokens)),
-            new_tokens: self.new_tokens,
-            tokens_since_last_punct: self.tokens_since_last_punct,
-        }
-    }
-}
-impl Debug for SequenceData {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SequenceData")
-            .field("tokens", &self.tokens)
-            .field("logprobs", &self.logprobs)
-            .field("new_tokens", &self.new_tokens)
-            .finish_non_exhaustive()
     }
 }
 

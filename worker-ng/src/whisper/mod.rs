@@ -12,3 +12,5 @@ pub mod tokenizer;
 
 #[cfg(test)]
 mod reference;
+
+mod util;
