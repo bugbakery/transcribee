@@ -216,9 +216,7 @@ class OnnxModelBuilder:
         head_size: int,
         n_head: int,
     ):
-        reshape_dims = self.initializer(
-            f"{name}.reshape_dims", np.array([0, -1, n_head, head_size])
-        )
+        reshape_dims = self.initializer(f"{name}.reshape_dims", np.array([0, 0, n_head, head_size]))
         q = self.node(f"{name}.reshape_q", "Reshape", [q, reshape_dims])
         q = self.node(f"{name}.transpose_q", "Transpose", [q], perm=[0, 2, 1, 3])
         k = self.node(f"{name}.reshape_k", "Reshape", [k, reshape_dims])
@@ -237,7 +235,9 @@ class OnnxModelBuilder:
         w = self.node(f"{name}.softmax", "Softmax", [qk])
         wv = self.node(f"{name}.wv_matmul", "MatMul", [w, v])
         wv = self.node(f"{name}.wv_transpose", "Transpose", [wv], perm=[0, 2, 1, 3])
-        wv_reshape_dims = self.initializer(f"{name}.wv_reshape_dims", np.array([0, 0, -1]))
+        wv_reshape_dims = self.initializer(
+            f"{name}.wv_reshape_dims", np.array([0, 0, n_head * head_size])
+        )
         wv = self.node(
             f"{name}.reshape_wv",
             "Reshape",
@@ -249,9 +249,9 @@ class OnnxModelBuilder:
     def sdpa(
         self,
         name: str,
-        q: str,  # (batch_size, q_sequence_length, q_hidden_size)
-        k: str,  # (batch_size, q_sequence_length, q_hidden_size)
-        v: str,  # (batch_size, q_sequence_length, q_hidden_size)
+        q: str,
+        k: str,
+        v: str,
         attn_mask: str,
         head_size: int,
         n_head: int,
@@ -293,21 +293,6 @@ class OnnxModelBuilder:
             )
         else:
             raise ValueError(f"unknown attention implementation '{self.attention_implementation}'")
-        self.value_info(
-            wv,
-            TensorProto.FLOAT16,
-            ["batch_size", f"{name}.q_sequence_length", hidden_size],
-        )
-        self.value_info(
-            qk,
-            TensorProto.FLOAT16,
-            [
-                "batch_size",
-                n_head,
-                f"{name}.q_sequence_length",
-                f"{name}.total_sequence_length",
-            ],
-        )
 
         return wv, qk
 
@@ -469,22 +454,22 @@ def create_cross_kv_prefill_model(b: OnnxModelBuilder) -> OnnxModelBuilder:
 
 
 def create_decoder(b: OnnxModelBuilder) -> OnnxModelBuilder:
-    x = b.input("input_ids", TensorProto.INT64, ["input_seq_storage_size", "seq_len"])
+    x = b.input("input_ids", TensorProto.INT64, ["input_seq_width", "seq_len"])
     seq_len = b.node("seq_len", "Shape", [x], start=1)
-
-    # to be used in the attention blocks (dont want to plumb it through)
-    indices = b.input("self_kv_cache_indices", TensorProto.INT64, ["batch_size"])
-    self_kv_cache_lengths = b.input(
-        "self_kv_cache_lengths", TensorProto.INT64, ["batch_size"]
-    )  # this is before reindexing through self_kv_cache_indices
-    self_kv_cache_lengths = b.node(
-        "self_kv_cache_lengths_gather", "Gather", [self_kv_cache_lengths, indices]
-    )
 
     token_embedding = b.initializer(
         "token_embedding", b.model.decoder.token_embedding.weight
     )  # [51866, 1280]
     x = b.node("embed_tokens", "Gather", [token_embedding, x])  # [batch_size, sequence_len, 1280]
+
+    # prepare positional emdebbings
+    indices = b.input("self_kv_cache_indices", TensorProto.INT64, ["batch_size"])
+    self_kv_cache_lengths = b.input(
+        "self_kv_cache_lengths", TensorProto.INT64, ["kv_cache_width"]
+    )  # this is before reindexing through self_kv_cache_indices
+    self_kv_cache_lengths = b.node(
+        "self_kv_cache_lengths_gather", "Gather", [self_kv_cache_lengths, indices]
+    )
 
     positional_embedding = b.initializer(
         "positional_embedding", b.model.decoder.positional_embedding
@@ -524,12 +509,13 @@ def create_decoder(b: OnnxModelBuilder) -> OnnxModelBuilder:
         [positional_embedding, positional_embedding_ranges],
     )
     x = b.node("add_positional_embedding", "Add", [x, positional_embedding])
+    b.value_info(x, TensorProto.FLOAT16, ["batch_size", "seq_len", 1280])
 
     cross_kv_cache_indices = b.input("cross_kv_cache_indices", TensorProto.INT64, ["batch_size"])
     self_attn_mask = b.input(
         "self_attn_mask",
         TensorProto.FLOAT,
-        ["batch_size", 1, "max_seq_len", "max_seq_len"],
+        ["batch_size", 1, "seq_len", "seq_len"],
     )
     self_attn_mask = b.node("cast_self_attn_mask", "Cast", [self_attn_mask], to=TensorProto.FLOAT16)
 
@@ -557,12 +543,23 @@ def create_decoder(b: OnnxModelBuilder) -> OnnxModelBuilder:
         x = b.residual_attention_block(
             f"block.{i}", block, x, [cross_k, cross_v], self_attn_mask=self_attn_mask
         )
+        b.value_info(x, TensorProto.FLOAT16, ["batch_size", "seq_len", 1280])
     x = b.layer_norm("ln", b.model.decoder.ln, x)
+
+    output_idx = b.input("output_idx", TensorProto.INT64, ["batch_size"])
+    output_idx_unsqueeze_axis = b.initializer(
+        "output_idx_unsqueeze_axis", np.array([1], dtype=np.int64)
+    )
+    output_idx = b.node(
+        "output_idx_unsqueeze", "Unsqueeze", [output_idx, output_idx_unsqueeze_axis]
+    )
+    x = b.node("gather_output", "GatherND", [x, output_idx], batch_dims=1)
+
     token_embedding_transposed = b.node("transpose_token_embedding", "Transpose", [token_embedding])
     x = b.node("matmul_final", "MatMul", [x, token_embedding_transposed])
 
     x = b.node("cast_logits", "Cast", [x], ["logits"], to=TensorProto.FLOAT)
-    b.output(x, TensorProto.FLOAT, ["batch_size", "input_seq_len+1", 51866])
+    b.output(x, TensorProto.FLOAT, ["batch_size", 51866])
 
     alignment_heads_list = []
     for i, (block, head) in enumerate(b.model.alignment_heads.indices().numpy().T):
