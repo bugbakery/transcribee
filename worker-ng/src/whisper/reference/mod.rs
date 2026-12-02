@@ -1,5 +1,5 @@
 use anyhow::Result;
-use ndarray::{ArrayD, ShapeBuilder};
+use ndarray::{ArrayD, Dim, IxDynImpl, ShapeBuilder, SliceArg};
 use npyz::WriterBuilder;
 use std::{
     fs::{self, File, OpenOptions},
@@ -13,18 +13,21 @@ use std::{
 
 pub fn is_similiar_to_reference(
     reference_name: &str,
+    reference_slice: impl SliceArg<Dim<IxDynImpl>>,
     ours_name: &str,
     x: ArrayD<f32>,
     acceptable_max_error: f32,
 ) -> bool {
     let ours_name = reference_name.replace(".npy", &format!("_{ours_name}.npy"));
-    let reference = get_reference_data(reference_name).unwrap();
+    let reference = get_reference_data(reference_name)
+        .unwrap()
+        .slice_move(reference_slice);
     assert_eq!(
         reference.shape(),
         x.shape(),
         "shapes dont match {reference_name}.shape() != {ours_name}.shape()"
     );
-    let (mean_error, max_error) = get_mean_and_max_error(reference.clone(), x.clone());
+    let (mean_error, max_error) = get_mean_and_max_error(reference.clone().into_dyn(), x.clone());
     let folder = get_reference_folder();
     write_ndarray_to_file(&folder.join(&ours_name), x.clone());
     if max_error <= acceptable_max_error {

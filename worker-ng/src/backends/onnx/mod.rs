@@ -1,4 +1,5 @@
 use ort::{environment::Environment, AsPointer, device::Device};
+use tracing::{Level, event};
 use std::sync::LazyLock;
 
 pub mod whisper_decoder;
@@ -11,7 +12,7 @@ pub static ORT_RUNTIME: LazyLock<Environment> = LazyLock::new(|| {
         Ok(s) if !s.is_empty() => {
             let path: std::path::PathBuf = s.into();
             let path = path.parent().unwrap().to_path_buf();
-            for provider in [/*"openvino",*/ "webgpu"] {
+            for provider in ["openvino", "webgpu"] {
                 let mut path = path.clone();
                 path.push(format!(
                     "{}onnxruntime_providers_{}{}",
@@ -19,7 +20,9 @@ pub static ORT_RUNTIME: LazyLock<Environment> = LazyLock::new(|| {
                     provider,
                     std::env::consts::DLL_SUFFIX
                 ));
-                env.register_ep_library(provider, path).unwrap()
+                if let Err(e) = env.register_ep_library(provider, path) {
+                    event!(Level::WARN, "error loading ep {provider}: {e}")
+                }
             }
         }
         _ => {}

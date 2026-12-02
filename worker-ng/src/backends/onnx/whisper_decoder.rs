@@ -7,7 +7,6 @@ use crate::whisper::{
         AlignmentData, AudioChunkHandle, SequenceHandle, TokenLogits, WhisperDecoderBackend,
     },
 };
-use crate::safetensors_reader::SafetensorsFile;
 use anyhow::{Context, Result, bail, format_err};
 use half::f16;
 use ndarray::{Array1, Array2, Array3, Array4, s};

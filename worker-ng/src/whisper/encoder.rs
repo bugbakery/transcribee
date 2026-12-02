@@ -49,12 +49,12 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperEncoderBackendFacto
             continue
         }
         let name = format!(
-            "ONNX: {ep}: {ty:?} 0x{vendor_id:x}",
+            "ONNX: {ep}: {ty:?}", // 0x{vendor_id:x}",
             ty = hardware_device.ty(),
             ep = device.ep().unwrap(),
-            vendor_id = hardware_device.vendor_id()
+//            vendor_id = hardware_device.vendor_id()
         );
-        println!("{} vendor: {}, vendor id: 0x{:x}, id: {}", name, hardware_device.vendor().unwrap(), hardware_device.vendor_id(), hardware_device.id());
+        //println!("{} vendor: {}, vendor id: 0x{:x}, id: {}", name, hardware_device.vendor().unwrap(), hardware_device.vendor_id(), hardware_device.id());
 
         let device_ptr = device.ptr();
         backends.push(b!(name, |model_path| {
@@ -139,7 +139,9 @@ pub fn compute_mel(mut samples: Vec<f32>) -> Result<Array2<f32>> {
 
 #[cfg(test)]
 mod test {
-    use super::*;
+    use ndarray::s;
+
+use super::*;
     use crate::{audio_reader::AudioReader, whisper::reference::is_similiar_to_reference};
 
     #[tokio::test]
@@ -148,6 +150,7 @@ mod test {
         let mel = compute_mel(ar.get(0..ar.len()).unwrap().to_vec()).unwrap();
         assert!(is_similiar_to_reference(
             "mel.npy",
+            s![.., ..],
             "ours",
             mel.into_dyn(),
             0.01

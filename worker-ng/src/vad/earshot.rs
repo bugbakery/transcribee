@@ -48,6 +48,7 @@ impl EarshotVadModel {
 mod test {
     use super::*;
 
+    #[test]
     fn test_smoke() {
         let ar = AudioReader::new("../worker/tests/data/sample.mp3").unwrap();
         let vad = EarshotVadModel::new(&ar).unwrap();

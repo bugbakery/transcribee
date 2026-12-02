@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::whisper::{decoder, encoder, models::WhisperModelFiles};
+use crate::whisper::{decoder, models::WhisperModelFiles};
 use anyhow::Result;
 use ndarray::Array2;
 use tokio::spawn;
@@ -120,7 +120,7 @@ fn benchmark(n: usize, mut work: impl FnMut()) -> (f32, f32, f32) {
 }
 
 fn benchmark_with_setup(n: usize, mut work: impl FnMut() -> f32) -> (f32, f32, f32) {
-    let mut times: Vec<f32> = (0..n)
+    let times: Vec<f32> = (0..n)
         .map(|_| {
             let time = work();
             event!(Level::INFO, "run took {:.02}ms", time * 1000.);
