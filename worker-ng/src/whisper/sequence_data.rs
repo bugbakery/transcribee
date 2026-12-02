@@ -1,7 +1,14 @@
-use std::fmt::Debug;
-use ndarray::{Array1, Array2, Array3, Axis, s, stack};
-use std::sync::Arc;
+use crate::whisper::tokenizer::Tokenizer;
+
 use super::handle::Handle;
+use anyhow::Result;
+use itertools::Itertools;
+use ndarray::{Array2, Array3, ArrayView3};
+use std::fmt::Debug;
+use std::sync::Arc;
+
+trait SliceIterator: DoubleEndedIterator + ExactSizeIterator {}
+impl<T: DoubleEndedIterator + ExactSizeIterator> SliceIterator for T {}
 
 #[derive(Clone, Default)]
 pub struct TokenData {
@@ -9,7 +16,19 @@ pub struct TokenData {
     pub logprob: f32,
     naive_token_time: f32,
     eot_prob: f32,
-    alignment_data: Arc<Array2<f32>>, // [heads, audio_len]
+    // this can be none between constructing a new prompt and running prefill on it
+    alignment_data: Option<Arc<Array2<f32>>>, // [heads, audio_len]
+}
+impl TokenData {
+    fn special(token: i64) -> Self {
+        Self {
+            token,
+            logprob: 0.0,
+            naive_token_time: 0.0,
+            eot_prob: 0.0,
+            alignment_data: None,
+        }
+    }
 }
 
 /// SequenceData holds a list of tokens and accompanied data.
@@ -39,8 +58,9 @@ pub struct TokenData {
 /// ]
 /// ```
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SequenceData {
+    startofprev: Option<TokenData>,
     primer: Vec<TokenData>,
     non_overlap_context: Vec<TokenData>,
     sot_sequence: Vec<TokenData>,
@@ -54,6 +74,7 @@ pub struct SequenceData {
     eot: Option<TokenData>,
 
     /// unique handle for this SequenceData
+    /// this is always changed when we change the sequence data
     handle: Handle,
 
     /// handle of the SequenceData used for the previous chunk to generated the context
@@ -66,6 +87,35 @@ pub struct SequenceData {
     tokens_since_last_punct: usize,
 }
 impl SequenceData {
+    pub fn empty_context(tokenizer: &Tokenizer, primer: &[i64], lang: &str) -> Self {
+        let (startofprev, primer) = if primer.is_empty() {
+            (
+                Some(TokenData::special(tokenizer.startofprev())),
+                primer.iter().map(|t| TokenData::special(*t)).collect_vec(),
+            )
+        } else {
+            (None, vec![])
+        };
+        let sot_sequence = tokenizer
+            .sot_sequence(lang)
+            .unwrap()
+            .iter()
+            .map(|t| TokenData::special(*t))
+            .collect_vec();
+        Self {
+            startofprev,
+            primer,
+            non_overlap_context: vec![],
+            sot_sequence,
+            overlap_context: vec![],
+            decoded: vec![],
+            eot: None,
+            handle: Handle::new(),
+            parent_handle: None,
+            tokens_since_last_punct: 0,
+        }
+    }
+
     /// returns the alignment data necessary to perform alignment
     /// for the "decoded tokens". This is a sequence of
     /// the alignment data generated for the token one before the decoded tokens
@@ -90,21 +140,106 @@ impl SequenceData {
         */
     }
 
-    /// returns all context tokens, with and without overlap,
-    /// but not including the start of transcript sequence and not the primer
-    pub fn context_token_data(&self) -> impl Iterator<Item=&TokenData> {
-        self.non_overlap_context.iter().chain(self.overlap_context.iter())
+    pub fn tokens_since_last_punct(&self) -> usize {
+        self.tokens_since_last_punct
     }
 
-    pub fn context_tokens(&self) -> impl Iterator<Item=&i64> {
+    #[must_use]
+    pub fn with_penalty(&self, penalty: f32) -> Self {
+        todo!();
+
+        /*
+        *                if new_seq_len > 0 {
+            // TODO: this produces an artifact in the token probabilites.
+            // Instead of applying this to an arbitrary token, add a
+            // penalty to SequenceData
+            new_seq.logprobs[new_seq_len - 1] += last_token_penalty.ln();
+        }
+        */
+    }
+
+    /// returns all context tokens, with and without overlap,
+    /// but not including the start of transcript sequence and not the primer
+    pub fn context_token_data(&self) -> impl Iterator<Item = &TokenData> {
+        self.non_overlap_context
+            .iter()
+            .chain(self.overlap_context.iter())
+    }
+
+    pub fn context_tokens(&self) -> impl Iterator<Item = i64> {
         self.context_token_data().map(|v| v.token)
     }
 
-    pub fn decoded_token_data(&self) -> impl Iterator<Item=&TokenData> {
+    pub fn parent_handle(&self) -> Option<Handle> {
+        self.parent_handle.clone()
+    }
+
+    pub fn handle(&self) -> Handle {
+        self.handle.clone()
+    }
+
+    pub fn decoded_token_data(&self) -> impl SliceIterator<Item = &TokenData> {
         self.decoded.iter()
     }
 
-    pub fn into_prompt_for_next(previous_chunk_duration_without_overlap: f32) {
+    pub fn decoded_tokens(&self) -> impl SliceIterator<Item = i64> {
+        self.decoded.iter().map(|d| d.token)
+    }
+
+    pub fn decoded_last_logprob(&self) -> f32 {
+        self.decoded.last().unwrap().logprob
+    }
+
+    pub fn decoded_last_naive_time(&self) -> f32 {
+        self.decoded.last().unwrap().naive_token_time
+    }
+
+    pub fn decoded_eot_prob(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = f32> + ExactSizeIterator<Item = f32> {
+        self.decoded.iter().map(|d| d.eot_prob)
+    }
+
+    pub fn decoded_naive_token_times(&self) -> impl SliceIterator<Item = f32> {
+        self.decoded.iter().map(|d| d.naive_token_time)
+    }
+
+    pub fn len(&self) -> usize {
+        self.all_token_data().count()
+    }
+
+    pub fn logprob_sum(&self) -> f32 {
+        self.all_token_data().map(|d| d.logprob).sum()
+    }
+
+    pub fn logprob_sum_normalized(&self) -> f32 {
+        self.logprob_sum() / self.len() as f32
+    }
+
+    fn token_data_overlap_and_decoded(&self) -> impl DoubleEndedIterator<Item = &TokenData> {
+        self.primer
+            .iter()
+            .chain(self.overlap_context.iter())
+            .chain(self.decoded.iter())
+    }
+
+    pub fn logprob_sum_normalized_overlap_and_decoded(&self) -> f32 {
+        let logprob_sum: f32 = self
+            .token_data_overlap_and_decoded()
+            .map(|d| d.logprob)
+            .sum();
+        let len = self.token_data_overlap_and_decoded().count();
+        logprob_sum / len as f32
+    }
+
+    #[must_use]
+    pub fn into_prompt_for_next(
+        &self,
+        tokenizer: &Tokenizer,
+        primer: &[i64],
+        language: &str,
+        previous_chunk_duration_without_overlap: f32,
+    ) -> Self {
         todo!();
         /*
         let mut tokens = vec![];
@@ -198,95 +333,95 @@ impl SequenceData {
         */
     }
 
+    #[must_use]
     pub fn with_decoded_peeled(&self, peel_amount: usize) -> Self {
         todo!()
     }
 
-    pub fn with_token_appended(&self, token: TokenData) -> Self {
+    #[must_use]
+    pub fn with_decoded_util(&self, last_decoded_to_keep_idx: usize) -> Self {
         todo!()
-
-        /*
-                    next_sequence_data.tokens.push(token);
-                    next_sequence_data.logprobs.push(token_prob.ln());
-         */
-         /*
-                    if self.whisper.punct_tokens.contains(token) {
-                        next_sequence_data.tokens_since_last_punct = 0;
-                    } else {
-                        next_sequence_data.tokens_since_last_punct += 1;
-                    }
-                    */
     }
 
-    pub fn prefill_alignment_data(&mut self, alignment_data: Array2<f32>) {
+    #[must_use]
+    pub fn with_decoded_token_appended(
+        &self,
+        token: i64,
+        token_prob: f32,
+        eot_prob: f32,
+        alignment_data: Array2<f32>,
+    ) -> Self {
         todo!()
         /*
-                    let mut new_sequence_data = sequence_data.clone();
-                    for i in 0..last_token_idx + 1 {
-                        new_sequence_data.alignment_data = new_sequence_data
-                            .alignment_data
-                            .with_element(slice.to_owned());
-
-                        // maintain naive token time
-                        let softmaxed =
-                            softmax(slice.mean_axis(Axis(0)).unwrap().into_dyn(), Axis(0));
-                        let mut argmax = 0;
-                        let mut max = 0.0;
-                        for (i, &x) in softmaxed.iter().enumerate() {
-                            if x > max {
-                                max = x;
-                                argmax = i
-                            }
-                        }
-                        let energy_around = softmaxed
-                            .slice(s![
-                                argmax.saturating_sub(5)..(argmax + 5).min(softmaxed.len())
-                            ])
-                            .sum();
-                        let argmax_time = argmax as f32 * 30. / 1500.;
-                        let last_time = *sequence_data.naive_token_times.last().unwrap_or(&0.0);
-                        let naive_token_time = if energy_around > 0.35 && argmax_time > last_time {
-                            argmax_time
-                        } else {
-                            last_time
-                        };
-                        new_sequence_data.naive_token_times.push(naive_token_time);
-                    }
-                    */
+                   next_sequence_data.tokens.push(token);
+                   next_sequence_data.logprobs.push(token_prob.ln());
+        */
+        /*
+        if self.whisper.punct_tokens.contains(token) {
+            next_sequence_data.tokens_since_last_punct = 0;
+        } else {
+            next_sequence_data.tokens_since_last_punct += 1;
+        }
+        */
     }
 
-    pub fn decoded_naive_last_time(&self) -> f32 {
+    #[must_use]
+    pub fn with_prefill_alignment_filled(&self, alignment_data: ArrayView3<f32>) -> Self {
         todo!()
+        /*
+        let mut new_sequence_data = sequence_data.clone();
+        for i in 0..last_token_idx + 1 {
+            new_sequence_data.alignment_data = new_sequence_data
+                .alignment_data
+                .with_element(slice.to_owned());
+
+            // maintain naive token time
+            let softmaxed =
+                softmax(slice.mean_axis(Axis(0)).unwrap().into_dyn(), Axis(0));
+            let mut argmax = 0;
+            let mut max = 0.0;
+            for (i, &x) in softmaxed.iter().enumerate() {
+                if x > max {
+                    max = x;
+                    argmax = i
+                }
+            }
+            let energy_around = softmaxed
+                .slice(s![
+                    argmax.saturating_sub(5)..(argmax + 5).min(softmaxed.len())
+                ])
+                .sum();
+            let argmax_time = argmax as f32 * 30. / 1500.;
+            let last_time = *sequence_data.naive_token_times.last().unwrap_or(&0.0);
+            let naive_token_time = if energy_around > 0.35 && argmax_time > last_time {
+                argmax_time
+            } else {
+                last_time
+            };
+            new_sequence_data.naive_token_times.push(naive_token_time);
+        }
+        */
     }
 
-    pub fn no_timing_progress_since(&self) -> usize {
-        let naive_time_now = next_sequence_data
-            .naive_token_times_decoded().rev().next();
+    pub fn no_timing_progress_in_decoded_since(&self) -> usize {
+        let naive_time_now = self.decoded_naive_token_times().rev().next();
 
         if let Some(naive_time_now) = naive_time_now {
-            next_sequence_data
-                .naive_token_times_decoded()
-                .rev().position(|time| time == naive_time_now).unwrap_or(0)
+            self.decoded_naive_token_times()
+                .rev()
+                .position(|time| time == naive_time_now)
+                .unwrap_or(0)
+        } else {
+            0
         }
-
-        0
     }
 
     // pub fn alignment_data_concatenated(&self, context_tokens_skip: usize) -> Array3<f32> {
     // }
 
-
     /*
     pub fn len(&self) -> usize {
         self.data.len()
-    }
-
-    pub fn handle(&self) -> Handle {
-        self.handle
-    }
-
-    pub fn parent_handle(&self) -> Handle {
-        self.parent_handle
     }
 
     pub fn logprob_sum(&self) -> f32 {
@@ -391,7 +526,7 @@ impl SequenceData {
     // }
     */
 
-
+    #[must_use]
     pub fn combine_decoded(
         &self,
         end_sequence_data: &Self,
@@ -399,34 +534,47 @@ impl SequenceData {
         offset_decoded_start_in_end: usize,
     ) -> Self {
         todo!()
-                    // let len_before = with_context.len() as i64;
-                    // let mut frankensteined_bar = with_context.with_x_tokens_removed_from_end(
-                    //     with_context.len() - join_point.offset_in_with_context,
-                    //     false,
-                    // );
-                    // frankensteined_bar
-                    //     .tokens
-                    //     .extend_from_slice(&match_without_context.tokens[without_context_start..]);
-                    // frankensteined_bar
-                    //     .logprobs
-                    //     .extend_from_slice(&match_without_context.logprobs[without_context_start..]);
-                    // for x in &match_without_context
-                    //     .alignment_data
-                    //     .to_vec(without_context_start)
-                    // {
-                    //     frankensteined_bar.alignment_data =
-                    //         frankensteined_bar.alignment_data.with_element(x.clone());
-                    // }
-                    // frankensteined_bar.new_tokens = (frankensteined_bar.new_tokens as i64
-                    //     + (frankensteined_bar.len() as i64 - len_before))
-                    //     as usize;
-                    // assert_eq!(
-                    //     frankensteined_bar.alignment_data.len(),
-                    //     frankensteined_bar.len()
-                    // );
-
+        // let len_before = with_context.len() as i64;
+        // let mut frankensteined_bar = with_context.with_x_tokens_removed_from_end(
+        //     with_context.len() - join_point.offset_in_with_context,
+        //     false,
+        // );
+        // frankensteined_bar
+        //     .tokens
+        //     .extend_from_slice(&match_without_context.tokens[without_context_start..]);
+        // frankensteined_bar
+        //     .logprobs
+        //     .extend_from_slice(&match_without_context.logprobs[without_context_start..]);
+        // for x in &match_without_context
+        //     .alignment_data
+        //     .to_vec(without_context_start)
+        // {
+        //     frankensteined_bar.alignment_data =
+        //         frankensteined_bar.alignment_data.with_element(x.clone());
+        // }
+        // frankensteined_bar.new_tokens = (frankensteined_bar.new_tokens as i64
+        //     + (frankensteined_bar.len() as i64 - len_before))
+        //     as usize;
+        // assert_eq!(
+        //     frankensteined_bar.alignment_data.len(),
+        //     frankensteined_bar.len()
+        // );
     }
 
+    fn all_token_data(&self) -> impl DoubleEndedIterator<Item = &TokenData> {
+        self.startofprev
+            .iter()
+            .chain(self.primer.iter())
+            .chain(self.non_overlap_context.iter())
+            .chain(self.sot_sequence.iter())
+            .chain(self.overlap_context.iter())
+            .chain(self.decoded.iter())
+    }
+    //    .chain(self.eot.iter())
+
+    pub fn all_tokens(&self) -> impl DoubleEndedIterator<Item = i64> {
+        self.all_token_data().map(|d| d.token)
+    }
 }
 
 impl Debug for SequenceData {

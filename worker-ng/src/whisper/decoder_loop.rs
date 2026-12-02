@@ -5,7 +5,7 @@
 //! WhisperDecoderBackend trait.
 //!
 //! One of the important techniques employed here is [beam search](https://en.wikipedia.org/wiki/File:Beam_search.gif)
-//! Here we call the set of all explored canidates a "beam". And each option in a beam a "canidate".
+//! Here we call the set of all explored candidates a "beam". And each option in a beam a "candidate".
 //!
 //! Furthermore, this uses the concept of a transcription restart chunk. Every nth chunk is a transcription restart chunk.
 //! All chunks transcribed after this one use the transcription result of this nth chunk when transcribed without any context itself as their context.
@@ -16,14 +16,16 @@ use super::decoder::{AudioChunkHandle, SequenceHandle};
 use super::encoder::{DynWhisperEncoderBackend, compute_mel};
 use super::math::softmax;
 use super::tokenizer::Tokenizer;
+use super::util;
 use crate::audio_reader::AudioReader;
 use crate::vad::chunking::get_chunks;
 use crate::vad::earshot::EarshotVadModel;
+use crate::whisper::sequence_data::SequenceData;
 use crate::whisper::timing::{calculate_alignment, preprocess_alignment_data};
 use crate::whisper::tokenizer::{LANGUAGES, NUM_TOKENS};
-use crate::whisper::tree_list::TreeList;
 use anyhow::{Ok, Result, bail};
-use ndarray::{Array1, Array2, Array3, Axis, s, stack};
+use itertools::Itertools;
+use ndarray::{Array1, Array2, Axis, s};
 use sentencex::segment;
 use std::char;
 use std::collections::HashMap;
@@ -46,7 +48,7 @@ pub struct WhisperModel {
     beamsearch_early_prune_max_decision_postpone: usize,
     max_tokens_without_timing_progress: usize,
 
-    startofprev_sequence: Vec<i64>,
+    primer: Vec<i64>,
     punct_chars: Vec<char>,
     punct_tokens: Vec<i64>,
     nudge_towards_punct_delay: usize,
@@ -64,8 +66,7 @@ impl WhisperModel {
         tokenizer: Tokenizer,
         max_parallel_chunks: usize,
     ) -> Result<Self> {
-        let mut startofprev_sequence = vec![tokenizer.startofprev()];
-        startofprev_sequence.extend_from_slice(&tokenizer.encode("").unwrap());
+        let primer = vec![];
 
         let punct_chars: Vec<char> = "?!.,¿¡;".chars().collect();
         let punct_tokens = (0..NUM_TOKENS as i64)
@@ -90,7 +91,7 @@ impl WhisperModel {
             beamsearch_early_prune_max_decision_postpone: 10,
             max_tokens_without_timing_progress: 20,
 
-            startofprev_sequence,
+            primer,
             punct_chars,
             punct_tokens,
             nudge_towards_punct_delay: 20,
@@ -133,16 +134,18 @@ impl Debug for WhisperModel {
             .field("reset_after_x_bars", &self.reset_after_x_bars)
             .field("overlap_s", &self.overlap_s)
             .field("max_parallel_chunks", &self.max_parallel_chunks)
-            .field("startofprev_sequence", &self.startofprev_sequence)
+            .field("primer", &self.primer)
             .finish_non_exhaustive()
     }
 }
 
-
 struct TranscribeChunkWithContextInput {
     chunk_idx: usize,
     audio: AudioChunkHandle,
-    previous_chunk_beam: Vec<SequenceData>,
+    /// Beam of the previous chunk,
+    /// or None if this is the first chunk itself
+    /// or NOne if this is a transcription restart chunk
+    previous_chunk_beam: Option<Vec<SequenceData>>,
     previous_chunk_duration_without_overlap: f32,
 }
 
@@ -225,13 +228,13 @@ impl<'w> WhisperTranscriptionSession<'w> {
     }
 
     fn longform_transcribe(&mut self) -> Result<()> {
-        #[derive(Debug)]
+        #[derive(Debug, Eq, PartialEq)]
         enum ChunkStates {
             // example state transition (A = CanProcessWithoutContext, others first letter):
-            // AWAW
-            // NCWC
-            // DNCD
-            // DDND
+            // 1. A W A W
+            // 2. N C W C
+            // 3. D N C D
+            // 4. D D N D
             CanProcessWithoutContext, // the initial state of the context restart points and the first chunk
             WaitingForPrevious,       // initial state of all the other chunks
             CanProcess,               // all dependencies are fulfilled and it can be decoded
@@ -282,9 +285,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 .filter(|(_, x)| x.can_process())
                 // slowly ramp up paralellism to get the first bars with less latency and later full throughput
                 .take(
-                    self.whisper
-                        .max_parallel_chunks
-                        // .min(i.saturating_sub(1).max(1)),
+                    self.whisper.max_parallel_chunks, // .min(i.saturating_sub(1).max(1)),
                 )
                 .map(|(i, _)| i)
                 .collect();
@@ -304,23 +305,27 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 .whisper
                 .decoder
                 .register_encoded_audio_chunks(&audio_encoded)?;
-            let no_context = vec![SequenceData::default()];
             let inputs: Vec<_> = audio_handles
                 .into_iter()
                 .zip(&to_process)
-                .map(|(audio_handle, &chunk_idx)| {
-                    let previous = match &chunk_states[chunk_idx] {
-                        ChunkStates::CanProcess => &decoded_chunks[chunk_idx - 1],
-                        ChunkStates::CanProcessWithoutContext => &no_context,
+                .map(|(audio, &chunk_idx)| {
+                    let previous_chunk_beam = match &chunk_states[chunk_idx] {
+                        ChunkStates::CanProcess => Some(decoded_chunks[chunk_idx - 1].clone()),
+                        ChunkStates::CanProcessWithoutContext => None,
                         _ => unreachable!(),
                     };
-                    let last_chunk_duration = if chunk_idx > 0 {
+                    let previous_chunk_duration_without_overlap = if chunk_idx > 0 {
                         let last_chunk = &self.chunks[chunk_idx - 1];
                         last_chunk.end - last_chunk.start - self.whisper.overlap_s
                     } else {
                         0.0
                     };
-                    (chunk_idx, audio_handle, previous, last_chunk_duration)
+                    TranscribeChunkWithContextInput {
+                        chunk_idx,
+                        audio,
+                        previous_chunk_beam,
+                        previous_chunk_duration_without_overlap,
+                    }
                 })
                 .collect();
 
@@ -389,29 +394,42 @@ impl<'w> WhisperTranscriptionSession<'w> {
             }
 
             while outboxed_idx < chunk_states.len()
-                && matches!(chunk_states[outboxed_idx], ChunkStates::Done)
+                && chunk_states[outboxed_idx] == ChunkStates::Done
             {
-                let bar = self.select_transcribed_chunk(
-                    outboxed_idx,
-                    decoded_chunks_again[outboxed_idx]
-                        .as_ref()
-                        .unwrap_or(&decoded_chunks[outboxed_idx]),
-                    decoded_chunks_again[outboxed_idx]
-                        .as_ref()
-                        .map(|_| &decoded_chunks[outboxed_idx]),
-                    if outboxed_idx < self.chunks.len() - 1 {
-                        decoded_chunks_again[outboxed_idx + 1]
-                            .as_ref()
-                            .or(decoded_chunks.get(outboxed_idx + 1))
+                let (with_context, without_context) = {
+                    let decoded = std::mem::take(&mut decoded_chunks[outboxed_idx]);
+                    let decoded_again = std::mem::take(&mut decoded_chunks_again[outboxed_idx]);
+                    if decoded_again.is_some() {
+                        // this is a "normal" double transcribed chunk
+                        (decoded_again, Some(decoded))
                     } else {
-                        None
-                    },
-                )?;
-                let to_atoms = self.sequence_data_to_atoms(outboxed_idx, &bar)?;
+                        if outboxed_idx == 0 {
+                            // This is the first chunk. In this case, there
+                            // is only on decode, and it is without context
+                            (None, Some(decoded))
+                        } else {
+                            // This is a normal transcribed chunk,
+                            // this only has a with context variant
+                            (Some(decoded), None)
+                        }
+                    }
+                };
+
+                let next_beam = decoded_chunks_again
+                    .get(outboxed_idx + 1)
+                    .and_then(Option::as_ref)
+                    .or(decoded_chunks.get(outboxed_idx + 1))
+                    .cloned();
+
+                let selected = self.select_transcribed_chunk(
+                    outboxed_idx,
+                    with_context,
+                    without_context,
+                    next_beam,
+                );
+                let to_atoms = self.sequence_data_to_atoms(outboxed_idx, &selected)?;
                 self.outbox_sentence_whisper_bars(&to_atoms, false)?;
                 self.encoded_chunks[outboxed_idx] = None;
-                decoded_chunks[outboxed_idx] = vec![];
-                decoded_chunks_again[outboxed_idx] = None;
                 outboxed_idx += 1;
             }
         }
@@ -441,142 +459,177 @@ impl<'w> WhisperTranscriptionSession<'w> {
         Ok(self.encoded_chunks[chunk_idx].as_ref().unwrap().clone())
     }
 
-    /// This function selects which canidate of the current beam,
+    /// This function selects which candidate of the current beam,
     /// based on the information of how transcription proceeded in the next chunk.
     /// If we are in a chunk that is transcribed twice
     /// (once with context and once without, which is done for "transcription restart chunks")
-    /// We first try to find a canidate among the chunks with context, that has equal ending to the
+    /// We first try to find a candidate among the chunks with context, that has equal ending to the
     /// chunk without context, that got used for the next chunk.
-    /// If there is no such canidate, we try to combine the best canidate of the chunk with context
+    /// If there is no such candidate, we try to combine the best candidate of the chunk with context
     /// and the chunk without context, in a way that maximizes the overlap (longest common substring)
     /// among the decoded tokens of them.
     ///
-    /// This function expects all canidates in the next beam to have the same prompt / predecessor chunk.
+    /// This function expects all candidates in the next beam to have the same prompt / predecessor chunk.
     #[instrument(level = Level::TRACE, skip_all)]
     fn select_transcribed_chunk(
         &mut self,
         chunk_idx: usize,
-        beam_with_context: &Vec<SequenceData>,
-        beam_without_context: Option<&Vec<SequenceData>>,
-        next_beam: Option<&Vec<SequenceData>>,
-    ) -> Result<SequenceData> {
-        if let Some(next_beam) = next_beam {
-            let best_next_canidate = next_beam.max_by(|a, b| {
-                b.logprob_sum_normalized().total_cmp(&a.logprob_sum_normalized())
-            }).unwrap();
+        mut beam_with_context: Option<Vec<SequenceData>>,
+        mut beam_without_context: Option<Vec<SequenceData>>,
+        mut next_beam: Option<Vec<SequenceData>>,
+    ) -> SequenceData {
+        // First point of action:
+        // we sort the beams here,
+        // so that greedily picking the first result from
+        // a .find(...) or just the first index always gives the candidate with highest logprob_sum_normalized()
+        for beam in [
+            &mut beam_with_context,
+            &mut beam_without_context,
+            &mut next_beam,
+        ] {
+            if let Some(beam) = beam {
+                beam.sort_by(|a, b| {
+                    b.logprob_sum_normalized()
+                        .total_cmp(&a.logprob_sum_normalized())
+                });
+            }
+        }
 
-            let context_tokens = best_next_canidate.context_tokens().to_vec();
-            event!(
-                Level::DEBUG,
-                chunk_idx,
-                "next_prompt: {}",
-                self.whisper.tokenizer.decode(&context_tokens)?
+        let next_beam_parent = next_beam.map(|next_beam| {
+            next_beam[0]
+                .parent_handle()
+                .expect("next beam always has an parent handle")
+        });
+
+        match (beam_with_context, beam_without_context, next_beam_parent) {
+            (None, Some(beam_without_context), Some(next_beam_parent)) => {
+                // this is the first chunk of the whole transcript, so we select the best beam without context, that ends with the prompt used for next_beam
+                beam_without_context
+                    .into_iter()
+                    .find(|canidate| canidate.handle() == next_beam_parent)
+                    .unwrap()
+            }
+            (Some(beam_with_context), None, Some(next_beam_parent)) => {
+                // this is a "normal" chunk
+                beam_with_context
+                    .into_iter()
+                    .find(|canidate| canidate.handle() == next_beam_parent)
+                    .unwrap()
+            }
+            (Some(beam_with_context), Some(beam_without_context), Some(next_beam_parent)) => {
+                // this is a double transcribed chunk (a transcription reset chunk)
+                // so we frankenstein it
+                let used_canidate_without_context = beam_without_context
+                    .into_iter()
+                    .find(|canidate| canidate.handle() == next_beam_parent)
+                    .unwrap();
+                let selected_canidate_with_context = beam_with_context[0].clone();
+                self.frankenstein_bar(
+                    chunk_idx,
+                    selected_canidate_with_context,
+                    used_canidate_without_context,
+                )
+            }
+            (Some(beam_with_context), _, None) => {
+                // this is a  at the end of the document
+                beam_with_context[0].clone()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[instrument(level = Level::TRACE, skip_all)]
+    pub fn frankenstein_bar(
+        &self,
+        chunk_idx: usize,
+        with_context: SequenceData,
+        without_context: SequenceData,
+    ) -> SequenceData {
+        event!(Level::DEBUG, chunk_idx, "frankensteining bar");
+        event!(Level::DEBUG, chunk_idx, "with context:");
+        event!(
+            Level::DEBUG,
+            chunk_idx,
+            "{}",
+            self.whisper.tokenizer.decode(with_context.all_tokens())
+        );
+        event!(Level::DEBUG, chunk_idx, "without context:");
+        event!(
+            Level::DEBUG,
+            chunk_idx,
+            "{}",
+            self.whisper.tokenizer.decode(without_context.all_tokens())
+        );
+
+        let (offset_in_with_context, offset_in_without_context, overlap_len) =
+            util::longest_common_substring(
+                &with_context.decoded_tokens().collect_vec(),
+                &without_context.decoded_tokens().collect_vec(),
             );
 
-            event!(Level::DEBUG, chunk_idx, "options:");
-            for canidate in beam_with_context {
+        let overlap_str = self.whisper.tokenizer.decode(
+            with_context
+                .decoded_tokens()
+                .skip(offset_in_with_context)
+                .take(overlap_len),
+        );
+
+        event!(
+            Level::INFO,
+            chunk_idx,
+            "Found overlap with len {overlap_len}: {overlap_str}",
+        );
+
+        // this is a magic fudge factor to determine if the overlap is kind of shit
+        // If this is the case, we just take the full bar with context
+        if overlap_str.len() < 4 {
+            event!(
+                Level::ERROR,
+                chunk_idx,
+                "could not fit bars together (overlap decoded is smaller than 4 characters). this _will_ cause an artifact (taking bar with context)",
+            );
+
+            with_context
+        } else {
+            if overlap_len < 5 {
                 event!(
-                    Level::DEBUG,
+                    Level::WARN,
                     chunk_idx,
-                    "\t{}",
-                    self.whisper.tokenizer.decode(canidate.all_tokens())?
+                    "overlap in gluing bars together is very small overlap of {}. the result might be wrong",
+                    overlap_len
                 );
             }
 
-            // we sort the beam with context here,
-            // so that greedily picking the first result from
-            // a .find(...) always gives the canidate with highest logprob_sum_normalized()
-            beam_with_context.sort_by(|a, b| {
-                b.logprob_sum_normalized().total_cmp(&a.logprob_sum_normalized())
-            });
-
-            let exact_match = beam_with_context.iter().find(|canidate| canidate.decoded_tokens().to_vec().ends_with(context_tokens));
-            if let Some(exact_match) = exact_match {
-                Ok(exact_match.clone())
-            } else {
-                let canidate_without_context_used = beam_without_context.find(|canidate| {
-                    canidate.handle() == best_next_canidate.parent_handle()
-                }).expect("huh? dazed and confused");
-
-                event!(Level::DEBUG, chunk_idx, "canidate without context used in next chunk:");
-                event!(
-                    Level::DEBUG,
-                    chunk_idx,
-                    "\t{}",
-                    self.whisper.tokenizer.decode(canidate_without_context_used.all_tokens())?
-                );
-
+            let full_overlap = without_context.len() == (offset_in_without_context + overlap_len);
+            if !full_overlap {
                 event!(
                     Level::WARN,
                     chunk_idx,
                     "The transcription with context did not match the next bar. Frankensteining together a new bar that matches... in some way..."
                 );
-                let best_canidate_with_context = beam_with_context[0];
-                event!(Level::DEBUG, chunk_idx, "canidate with context used for frankensteining:");
-                event!(
-                    Level::DEBUG,
-                    chunk_idx,
-                    "\t{}",
-                    self.whisper.tokenizer.decode(best_canidate_with_context.all_tokens())?
-                );
-
-                let (offset_in_with_context, offset_in_without_context, overlap_len) =
-                    util::longest_common_substring(
-                        best_canidate_with_context.decoded_tokens(),
-                        canidate_without_context_used.decoded_tokens()
-                    );
-
-                let overlap_str = self.whisper.tokenizer.decode(
-                    best_canidate_with_context.decoded_tokens().skip(offset_in_with_context).take(overlap_len),
-                ).unwrap();
-
+            } else {
                 event!(
                     Level::INFO,
                     chunk_idx,
-                    "Found overlap with len {overlap_len}: {overlap_str}",
+                    "Found exact match :), The result might not be shit"
                 );
-
-
-                // this is a magic fudge factor to determine if the overlap is kind of shit
-                // If this is the case, we just take the full bar with context
-                if overlap_str.len() < 4 {
-                    event!(
-                        Level::ERROR,
-                        chunk_idx,
-                        "could not fit bars together. this _will_ cause an artifact (taking bar with context)",
-                    );
-
-                    Ok(best_canidate_with_context)
-                } else {
-                    if join_point.overlap_len < 5 {
-                        event!(
-                            Level::WARN,
-                            chunk_idx,
-                            "overlap in gluing bars together is very small {} tokens. the result might be wrong",
-                            join_point.overlap_len
-                        );
-                    }
-
-                    event!(
-                        Level::INFO,
-                        chunk_idx,
-                        "offset_in_with_context={}, offset_in_without_context={}, overlap_len={}",
-                        offset_in_with_context,
-                        prompt_in_without_context,
-                        overlap_len
-                    );
-
-                    let frankensteined_bar = best_canidate_with_context.combine_decoded(
-                        canidate_without_context_used,
-                        offset_in_with_context,
-                        offset_in_without_context,
-                        overlap_len
-                    );
-                    Ok(frankensteined_bar)
-                }
             }
-        } else {
-            Ok(best_canidate_with_context)
+
+            event!(
+                Level::INFO,
+                chunk_idx,
+                "offset_in_with_context={}, offset_in_without_context={}, overlap_len={}",
+                offset_in_with_context,
+                offset_in_without_context,
+                overlap_len
+            );
+
+            // this assumes that combine decoded takes as much as possible from with_context
+            with_context.combine_decoded(
+                &without_context,
+                offset_in_with_context,
+                offset_in_without_context,
+            )
         }
     }
 
@@ -588,21 +641,26 @@ impl<'w> WhisperTranscriptionSession<'w> {
     ) -> Result<Vec<Atom>> {
         let chunk = &self.chunks[chunk_idx];
         let preprocessed = preprocess_alignment_data(
-            sequence_data.alignment_data_for_decoded(),
+            sequence_data.alignment_data_for_decoded()?,
             ((chunk.end - chunk.start) * 1500. / 30.) as usize,
         );
         let alignment = calculate_alignment(preprocessed.clone())?;
 
-        self.timing_helper.output_tokens += sequence_data.decoded_token_data().len();
+        self.timing_helper.output_tokens += sequence_data.decoded_tokens().len();
 
         let mut atoms = vec![];
-        for (token_data, (start, end)) in sequence_data.decoded_token_data().zip(
-            alignment.iter().tuple_windows(2)
-        ) {
-            let text = self.whisper.tokenizer.decode_single(*token_data).unwrap();
-            let start = start as f32 / 1500. * 30. + chunk_range.start;
-            let end = end as f32 / 1500. * 30. + chunk_range.start;
-            let conf = toke_data.logprob.exp();
+        for (token_data, (start, end)) in sequence_data
+            .decoded_token_data()
+            .zip(alignment.iter().tuple_windows())
+        {
+            let text = self
+                .whisper
+                .tokenizer
+                .decode_single(token_data.token)
+                .unwrap();
+            let start = *start as f32 / 1500. * 30. + chunk.start;
+            let end = *end as f32 / 1500. * 30. + chunk.start;
+            let conf = token_data.logprob.exp();
             if let Some(word) = text.strip_prefix(char::is_whitespace) {
                 // for tokens beginning with whitespace, we strip of the whtespace into a seperate
                 // untimed token and use vad data to shrik the time of the rest on the left side
@@ -924,112 +982,120 @@ impl<'w> WhisperTranscriptionSession<'w> {
     ) -> Result<Vec<Vec<SequenceData>>> {
         let mut transcribe_chunk_inputs: Vec<TranscribeChunkInput> = vec![];
         for input in inputs {
-            let mut chunk_beam = input.iter().map(|input| {
-                input.previous_chunk_beam.into_prompt_for_next(input.previous_chunk_duration_without_overlap)
-            }).collect::<Vec<_>>();
+            let chunk_idx = input.chunk_idx;
+            let chunk_beam = match &input.previous_chunk_beam {
+                Some(previous_chunk_beam) => {
+                    previous_chunk_beam
+                        .iter()
+                        .map(|candidate| {
+                            candidate.into_prompt_for_next(
+                                &self.whisper.tokenizer,
+                                &self.whisper.primer,
+                                self.language.as_ref().unwrap(),
+                                input.previous_chunk_duration_without_overlap,
+                            )
+                        })
+                        .collect_vec()
+                }
+                None => {
+                    // this chunks has no context, so create a sequence data with empty context
+                    vec![SequenceData::empty_context(
+                        &self.whisper.tokenizer,
+                        &self.whisper.primer,
+                        &self.language.as_ref().unwrap()
+                    )]
+                }
+            };
 
             event!(Level::DEBUG, chunk_idx, "prompts:");
-            for prompt in &prompts {
+            for prompt in &chunk_beam {
                 event!(
                     Level::DEBUG,
                     chunk_idx,
                     "\t{}",
-                    self.whisper.tokenizer.decode(&prompt.tokens).unwrap()
+                    self.whisper.tokenizer.decode(prompt.all_tokens())
                 )
             }
-            transcribe_chunk_inputs.push(TranscribeChunkInput  {
+            transcribe_chunk_inputs.push(TranscribeChunkInput {
                 chunk_idx: input.chunk_idx,
-                audio_chunk_handle: input.audio_chunk_handle.clone(),
-                chunk_beam
+                audio: input.audio.clone(),
+                chunk_beam,
             });
         }
 
         // TODO: detect common prefixes and only prefill once. this might save a lot of compute
         let transcribed = self.transcribe_chunks(&transcribe_chunk_inputs)?;
 
-        let mut outputs = vec![];
-        for (input, mut beam) in inputs.zip(transcribed.into_iter()) {
+        let mut outputs: Vec<Vec<SequenceData>> = vec![];
+        for (input, mut beam) in inputs.iter().zip(transcribed.into_iter()) {
+            let chunk_idx = input.chunk_idx;
             beam.sort_by(|a, b| {
                 b.logprob_sum_normalized_overlap_and_decoded()
                     .total_cmp(&a.logprob_sum_normalized_overlap_and_decoded())
             });
 
-            let mut canidates = vec![];
-            for (i, canidate) in beam.iter().enumerate() {
-                let mut add_canidate = |peel: usize, last_token_penalty: f32| {
-                    let mut new_seq = seq.with_decoded_peeled(peel);
-                    todo!()
-
-                    /*
-                    let new_seq_len = new_seq.len();
-                    if new_seq_len > 0 {
-                        // TODO: this produces an artifact in the token probabilites.
-                        // Instead of applying this to an arbitrary token, add a
-                        // penalty to SequenceData
-                        new_seq.logprobs[new_seq_len - 1] += last_token_penalty.ln();
-                    }
+            let mut candidates = vec![];
+            for (i, candidate) in beam.iter().enumerate() {
+                let mut add_candidate = |peel: usize, last_token_penalty: f32| {
+                    let mut new_seq = candidate
+                        .with_decoded_peeled(peel)
+                        .with_penalty(last_token_penalty);
                     event!(
                         Level::DEBUG,
-                        input_idx = x[input_idx].0,
+                        chunk_idx,
                         "\t {} {}",
-                        self.whisper
-                            .tokenizer
-                            .decode(&seq.tokens[..seq.len() - peel])
-                            .unwrap(),
+                        self.whisper.tokenizer.decode(new_seq.all_tokens()),
                         new_seq.logprob_sum_normalized()
                     );
-                    */
-                    canidates.push(new_seq);
+                    candidates.push(new_seq);
                 };
 
-                // add canidate as is to output
-                add_canidate(0, 1.0);
-
+                // add candidate as is to output
+                add_candidate(0, 1.0);
 
                 // the most likely sequence gets special treatment:
-                // We generate an extra canidate if it ends on punctuation
-                // and an extra canidate with the last word removed
+                // We generate an extra candidate if it ends on punctuation
+                // and an extra candidate with the last word removed
                 if i == 0 {
-                    // peel off one token of the most likely canidate if it is punctuation
-                    if let Some(last_token) = canidate.decoded_tokens().last() {
-                        if self.whisper.punct_tokens.contains(last_token) {
-                            add_canidate(1, 0.9);
+                    // peel off one token of the most likely candidate if it is punctuation
+                    if let Some(last_token) = candidate.decoded_tokens().last() {
+                        if self.whisper.punct_tokens.contains(&last_token) {
+                            add_candidate(1, 0.9);
                         }
                     }
 
                     // peel of one word of the most likely sequence
                     // (because the last word is sometimes bullshit when it is cut off in the middle)
-                    let to_peel = canidate.decoded_tokens().rev().position(|token| {
-                        self
-                            .whisper
+                    let to_peel = candidate.decoded_tokens().rev().position(|token| {
+                        self.whisper
                             .tokenizer
-                            .decode_single(seq.tokens[seq.tokens.len() - peel])
+                            .decode_single(token)
                             .unwrap()
                             .starts_with(" ")
                     });
 
                     if let Some(to_peel) = to_peel {
-                        add_canidate(to_peel, 0.5 / to_peel as f32);
+                        add_candidate(to_peel, 0.5 / to_peel as f32);
                     }
                 }
             }
 
             // force convergence to one prompt (this is needed so that we have to buffer at most one bar)
-            let best_prompt_handle = canidates[0].parent_handle().unwrap();
-            outputs.retain(|seq| {
-                let keep = seq.parent_handle.unwrap() == best_prompt_handle;
+            let best_prompt_handle = candidates[0].parent_handle();
+            candidates.retain(|seq| {
+                let keep = seq.parent_handle() == best_prompt_handle;
                 if !keep {
                     event!(
                         Level::DEBUG,
-                        input_idx = x[input_idx].0,
+                        chunk_idx,
                         "{} -> prune (force convergence to one prompt at the end of bar)",
-                        self.whisper.tokenizer.decode(&seq.all_tokens()).unwrap(),
+                        self.whisper.tokenizer.decode(seq.all_tokens()),
                     );
                 }
-                ret
+                keep
             });
 
-            outputs.push(canidates);
+            outputs.push(candidates);
         }
         Ok(outputs)
     }
@@ -1044,34 +1110,43 @@ impl<'w> WhisperTranscriptionSession<'w> {
         &mut self,
         inputs: &[TranscribeChunkInput],
     ) -> Result<Vec<Vec<SequenceData>>> {
+        #[derive(Clone, Debug)]
         struct Chunk {
             chunk_idx: usize,
             audio: AudioChunkHandle,
-            beam: Vec<(SequenceHandle, SequenceData)>
-        };
-        let mut chunks = inputs.into_iter().map(|input| {
-            Chunk {
+            beam: Vec<(SequenceHandle, SequenceData)>,
+        }
+
+        let mut chunks = inputs
+            .into_iter()
+            .map(|input| Chunk {
                 chunk_idx: input.chunk_idx,
                 audio: input.audio.clone(),
-                beam: input.chunk_beam.into_iter().map(|canidate| {
-                    (
-                        self.whisper
-                            .decoder
-                            .register_sequence(&canidate.all_tokens()),
-                        canidate,
-                    )
-                }).collect()
-            }
-        }).collect::<Vec<_>>();
+                beam: input
+                    .chunk_beam
+                    .into_iter()
+                    .map(|candidate| {
+                        (
+                            self.whisper
+                                .decoder
+                                .register_sequence(&candidate.all_tokens().collect_vec()),
+                            candidate,
+                        )
+                    })
+                    .collect(),
+            })
+            .collect_vec();
 
         let mut finished: Vec<Vec<SequenceData>> = vec![vec![]; inputs.len()];
         for i in 0.. {
-            let decoder_input: Vec<_> = chunks.zip(finished)
+            let decoder_input: Vec<_> = chunks
+                .iter()
+                .zip(finished)
                 // Stop beam search for this beam, if we found #beam_width finished
-                // canidates
+                // candidates
                 .filter(|(_chunk, finished)| finished.len() < self.whisper.beam_width)
                 .flat_map(|(chunk, finished)| {
-                    if !beam.is_empty() {
+                    if !chunk.beam.is_empty() {
                         event!(
                             Level::TRACE,
                             chunk_idx = chunk.chunk_idx,
@@ -1082,7 +1157,10 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         self.timing_helper.beam_widths.push(chunk.beam.len());
                     }
 
-                    chunk.beam.iter().map(|(seq, _)| (audio.clone(), seq.clone()))
+                    chunk
+                        .beam
+                        .iter()
+                        .map(|(seq, _)| (chunk.audio.clone(), seq.clone()))
                 })
                 .collect();
             if decoder_input.is_empty() {
@@ -1090,8 +1168,9 @@ impl<'w> WhisperTranscriptionSession<'w> {
             }
 
             let start = Instant::now();
-            let alignment_data = self.whisper.decoder.forward(&decoder_input)?;
-            if alignment_data.shape()[2] > 1 {
+            let (token_logits, alignment_data) = self.whisper.decoder.forward(&decoder_input)?;
+            let max_seq_len = alignment_data.shape()[2];
+            if max_seq_len > 1 {
                 self.timing_helper
                     .prefill
                     .push((start.elapsed(), alignment_data.shape()[0]));
@@ -1114,13 +1193,13 @@ impl<'w> WhisperTranscriptionSession<'w> {
 
             let mut next_chunks = chunks.clone();
             let mut result_idx = 0;
-            chunks = chunks.into_iter().zip(finished).map(|(chunk, finished)| {
+            chunks = chunks.into_iter().zip(finished).flat_map(|(chunk, finished)| {
                 if finished.len() >= self.whisper.beam_width {
-                    continue;
+                    return None
                 }
                 // inside this for loop happens beam search
                 struct TopNEntry {
-                    canidate_idx: usize,
+                    candidate_idx: usize,
                     token: i64,
                     token_prob: f32,
                     eot_prob: f32 // TODO: this technically could live outside of the top n vec, if we store it sideband
@@ -1130,14 +1209,14 @@ impl<'w> WhisperTranscriptionSession<'w> {
                     TopNVec::new(self.whisper.beam_width);
 
                 let result_base = result_idx;
-                for (canidate_idx, (_, sequence_data)) in  chunk.beam.iter().enumerate() {
+                for (candidate_idx, (_, sequence_data)) in  chunk.beam.iter().enumerate() {
                     let last_token_idx = if i == 0 { sequence_data.len() - 1 } else { 0 };
                     let mut result_slice =
-                        result.slice(s![result_idx, ..]).to_owned();
-                    if sequence_data.tokens_since_last_punct
+                        token_logits.slice(s![result_idx, ..]).to_owned();
+                    if sequence_data.tokens_since_last_punct()
                         > self.whisper.nudge_towards_punct_delay
                     {
-                        let nudge_factor = (sequence_data.tokens_since_last_punct
+                        let nudge_factor = (sequence_data.tokens_since_last_punct()
                             - self.whisper.nudge_towards_punct_delay)
                             as f32
                             * self.whisper.nudge_towards_punct_rate;
@@ -1147,7 +1226,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                     }
 
                     let token_probs: Array1<f32> =
-                        softmax(result_slice.into_dyn(), Axis(0)).into_dimensionality()?;
+                        softmax(result_slice.into_dyn(), Axis(0)).into_dimensionality().unwrap();
 
                     let eot_prob = token_probs[self.whisper.tokenizer.endoftext() as usize];
                     let seq_base_logprob = sequence_data.logprob_sum();
@@ -1156,7 +1235,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         let total_logprob = (seq_base_logprob + token_prob.ln()) / seq_len;
                         best.insert(
                             total_logprob,
-                            TopNEntry { canidate_idx, token: token as i64, token_prob, eot_prob },
+                            TopNEntry { candidate_idx, token: token as i64, token_prob, eot_prob },
                         );
                     }
 
@@ -1178,23 +1257,33 @@ impl<'w> WhisperTranscriptionSession<'w> {
                     .unwrap_or(0.0);
 
                 let mut next_beam = Vec::new();
-                for (score, TopNEntry {canidate_idx, token, token_prob, eot_prob}) in best.data {
-                    let (sequence_handle, last_sequence_data) = chunk.beam[canidate_idx];
-                    let mut next_sequence_data = last_sequence_data.clone()
+                for (score, TopNEntry {candidate_idx, token, token_prob, eot_prob}) in best.data {
+                    let result_idx = result_base + candidate_idx;
 
-                    let alignment_slice = alignment_data.slice(s![result_base + canidate_idx, .., i, ..]);
-                    next_sequence_data.prefill_alignment(alignment_slice);
+                    let (sequence_handle, last_sequence_data) = chunk.beam[candidate_idx];
 
-                    next_sequence_data = next_sequence_data.with_tokens_appended(
-                        TokenData {
-                            token,
-                            token_prob,
-                            eot_prob,
-                        }
+
+                    let next_sequence_data;
+                    let next_token_alignment_data;
+                    if i == 0 {
+                        let prefill_alignment_data = alignment_data.slice(s![result_idx, ..last_sequence_data.len() - 1, 0, ..]);
+                        next_sequence_data = last_sequence_data.with_prefill_alignment_filled(prefill_alignment_data);
+                        next_token_alignment_data = alignment_data.slice(s![result_idx, .., last_sequence_data.len(), ..])
+                    } else {
+                        next_sequence_data = last_sequence_data;
+                        next_token_alignment_data =alignment_data.slice(s![result_idx, .., 0, ..])
+                    };
+
+
+                    let next_sequence_data = next_sequence_data.with_decoded_token_appended(
+                        token,
+                        token_prob,
+                        eot_prob,
+                        next_token_alignment_data.to_owned()
                     );
 
-                    let next_seq = self.whisper.decoder.append_token_to_sequence(seq, token)?;
-                    let naive_token_time = next_sequence_data.decoded_naive_last_time();
+                    let next_seq = self.whisper.decoder.append_token_to_sequence(&sequence_handle, token).unwrap();
+                    let naive_token_time = next_sequence_data.decoded_last_naive_time();
 
                     if token == self.whisper.tokenizer.endoftext() {
                         if token_prob > self.whisper.beamsearch_early_prune_min_token_conf
@@ -1204,7 +1293,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                 Level::TRACE,
                                 chunk_idx = chunk.chunk_idx,
                                 "{} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> finished",
-                                self.whisper.tokenizer.decode(&next_sequence_data.tokens)?,
+                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
                             );
                             finished.push(next_sequence_data);
                         } else {
@@ -1212,7 +1301,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                 Level::TRACE,
                                 chunk_idx = chunk.chunk_idx,
                                 "{} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> prune (too low token prob)",
-                                self.whisper.tokenizer.decode(&next_sequence_data.tokens)?,
+                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
                             );
                         }
                     } else if next_sequence_data.len() >= WhisperModel::MAX_DECODER_TOKENS
@@ -1227,49 +1316,28 @@ impl<'w> WhisperTranscriptionSession<'w> {
                             Level::INFO,
                             chunk_idx = chunk.chunk_idx,
                             "{} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> finished",
-                            self.whisper.tokenizer.decode(&next_sequence_data.tokens)?,
+                            self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
                         );
                         finished.push(next_sequence_data);
                     } else if finished.is_empty() {
                         // we cannot prune all
 
-                        if next_sequence_data.no_timing_progress_since()
+                        if next_sequence_data.no_timing_progress_in_decoded_since()
                             > self.whisper.max_tokens_without_timing_progress
                         {
                             // no timing progress since 20 tokens: probably we are stuck in a loop but we did not generate
                             // an eot token yet. Now we cut the sequence at the position that is most likely to be the end
-                            let eot_probs: &[f32] =
-                                next_sequence_data.eot_prob_decoded().rev().take(self.whisper.max_tokens_without_timing_progress).rev();
-                            let mut argmax = 0;
-                            let mut max = 0.0;
-                            for (i, &x) in eot_probs.iter().enumerate() {
-                                if x > max {
-                                    max = x;
-                                    argmax = i
-                                }
-                            }
-                            let cut_sequence = next_sequence_data
-                                .with_decoded_peeled(eot_probs.len() - argmax, false);
+                            let eot_probs =
+                                next_sequence_data.decoded_eot_prob().rev().take(self.whisper.max_tokens_without_timing_progress).rev();
+                            let argmax = util::argmax(eot_probs).unwrap();
+                            let cut_sequence = next_sequence_data.with_decoded_util(argmax);
                             event!(
                                 Level::TRACE,
                                 chunk_idx = chunk.chunk_idx,
-                                "{} (score: {}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> finished (cut {} tokens off the end because no progress)",
-                                self.whisper.tokenizer.decode(&next_sequence_data.tokens)?,
+                                "{} (score: {}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> finished (cut all tokens after {} because no progress)",
+                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
                                 score,
-                                eot_probs.len() - argmax,
-                            );
-                            event!(
-                                Level::TRACE,
-                                chunk_idx = chunk.chunk_idx,
-                                "cut tokens of end eot probs: {:?}",
-                                eot_probs
-                            );
-                            event!(
-                                Level::TRACE,
-                                chunk_idx = chunk.chunk_idx,
-                                "before eot probs: {:?}",
-                                &next_sequence_data.eot_prob[..next_sequence_data.eot_prob.len()
-                                    - self.whisper.max_tokens_without_timing_progress]
+                                argmax,
                             );
                             finished.push(cut_sequence);
                             break;
@@ -1281,7 +1349,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                 Level::TRACE,
                                 chunk_idx = chunk.chunk_idx,
                                 "{} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> continue (because all are shit)",
-                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens())?,
+                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
                             );
                             next_beam.push((next_seq, next_sequence_data));
                         } else if token_prob > self.whisper.beamsearch_early_prune_min_token_conf
@@ -1294,14 +1362,14 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                 Level::TRACE,
                                 chunk_idx = chunk.chunk_idx,
                                 "{} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> prune (too low token prob)",
-                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens())?,
+                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
                             );
                             self.timing_helper.pruned += 1;
                         }
                     } else {
                         // we could prune all
 
-                        if next_sequence_data.no_timing_progress_since()
+                        if next_sequence_data.no_timing_progress_in_decoded_since()
                             > self.whisper.max_tokens_without_timing_progress
                         {
                             // we prune the beam because of no timing progress
@@ -1309,7 +1377,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                 Level::TRACE,
                                 chunk_idx = chunk.chunk_idx,
                                 "{} (score: {}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> prune (no timing progress since {} tokens)",
-                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens())?,
+                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
                                 score,
                                 self.whisper.max_tokens_without_timing_progress
                             );
@@ -1325,7 +1393,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                 Level::TRACE,
                                 chunk_idx = chunk.chunk_idx,
                                 "{} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> prune (too low token prob)",
-                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens())?,
+                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
                             );
                             self.timing_helper.pruned += 1;
                         }
@@ -1338,33 +1406,33 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 // branch of this split to take.
                 //
                 // TODO: this is actually not fit for purpose atm:
-                // It generates the canidates it compares to consider pruning them,
+                // It generates the candidates it compares to consider pruning them,
                 // by looking at every beam that has 10 equal tokens at the end.
                 // This is however not really what the goal of this is.
-                next_beam.retain(|(_, sequence_data)| {
-                    if sequence_data.decoded_tokens().len()
+                next_beam.retain(|(_, prospective_candidate)| {
+                    if prospective_candidate.decoded_tokens().count()
                         < self.whisper.beamsearch_early_prune_max_decision_postpone
                     {
                         event!(
                             Level::TRACE,
                             chunk_idx = chunk.chunk_idx,
                             "{tokens} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> continue",
-                            tokens = self.whisper.tokenizer.decode(&sequence_data.tokens).unwrap(),
-                            score = sequence_data.logprob_sum_normalized(),
-                            token_prob = sequence_data.logprobs.last().unwrap().exp(),
-                            naive_token_time = sequence_data.naive_token_times.last().unwrap()
+                            tokens = self.whisper.tokenizer.decode(prospective_candidate.all_tokens()),
+                            score = prospective_candidate.logprob_sum_normalized(),
+                            token_prob = prospective_candidate.decoded_last_logprob().exp(),
+                            naive_token_time = prospective_candidate.decoded_last_naive_time()
                         );
                         self.timing_helper.not_pruned += 1;
                         return true;
                     };
-                    let sibling_tokens = &sequence_data.all_tokens()
-                        .rev().take(self.whisper.beamsearch_early_prune_max_decision_postpone).collect::<Vec<>();
+                    let sibling_tokens = prospective_candidate.all_tokens()
+                        .rev().take(self.whisper.beamsearch_early_prune_max_decision_postpone).collect_vec();
                     let siblings = next_beam_clone
                         .iter()
                         .map(|(_, sequence_data)| sequence_data)
                         .filter(|candidate| {
-                            let sibling_tokens = &sequence_data.all_tokens()
-                                .rev().take(self.whisper.beamsearch_early_prune_max_decision_postpone).collect::<Vec<>();
+                            let candidate_sibling_tokens = prospective_candidate.all_tokens()
+                                .rev().take(self.whisper.beamsearch_early_prune_max_decision_postpone).collect_vec();
                             candidate_sibling_tokens == sibling_tokens
                         });
                     let best_sibling = siblings
@@ -1373,16 +1441,16 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                 .total_cmp(&b.logprob_sum_normalized())
                         })
                         .unwrap();
-                    let keep = (best_sibling.handle() == sequence_data.handle()) || (sibling_tokens.len() == 0);
+                    let keep = (best_sibling.handle() == prospective_candidate.handle()) || (sibling_tokens.len() == 0);
                     if keep {
                         event!(
                             Level::TRACE,
                             chunk_idx = chunk.chunk_idx,
                             "{tokens} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> continue",
-                            tokens = self.whisper.tokenizer.decode(&sequence_data.tokens).unwrap(),
-                            score = sequence_data.logprob_sum_normalized(),
-                            token_prob = sequence_data.logprobs.last().unwrap().exp(),
-                            naive_token_time = sequence_data.naive_token_times.last().unwrap()
+                            tokens = self.whisper.tokenizer.decode(prospective_candidate.all_tokens()),
+                            score = prospective_candidate.logprob_sum_normalized(),
+                            token_prob = prospective_candidate.decoded_last_logprob().exp(),
+                            naive_token_time = prospective_candidate.decoded_last_naive_time()
                         );
                         self.timing_helper.not_pruned += 1;
                         true
@@ -1391,17 +1459,18 @@ impl<'w> WhisperTranscriptionSession<'w> {
                             Level::TRACE,
                             chunk_idx = chunk.chunk_idx,
                             "{tokens} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> prune (max decision time exceeded)",
-                            tokens = self.whisper.tokenizer.decode(&sequence_data.tokens).unwrap(),
-                            score = sequence_data.logprob_sum_normalized(),
-                            token_prob = sequence_data.logprobs.last().unwrap().exp(),
-                            naive_token_time = sequence_data.naive_token_times.last().unwrap()
+                            tokens = self.whisper.tokenizer.decode(prospective_candidate.all_tokens()),
+                            score =prospective_candidate.logprob_sum_normalized(),
+                            token_prob =prospective_candidate.decoded_last_logprob().exp(),
+                            naive_token_time =prospective_candidate.decoded_last_naive_time()
                         );
                         self.timing_helper.pruned += 1;
                         false
                     }
                 });
 
-                chunk.beam = next_beam
+                chunk.beam = next_beam;
+                Some(chunk)
             }).collect();
         }
 
@@ -1424,7 +1493,8 @@ impl<'w> WhisperTranscriptionSession<'w> {
             .iter()
             .map(|chunk| (chunk.clone(), prompt.clone()))
             .collect();
-        let _alignment_data = self.whisper.decoder.forward(&decoder_input)?;
+
+        let (token_logits, _alignment_data) = self.whisper.decoder.forward(&decoder_input)?;
 
         let language_tokens = LANGUAGES
             .iter()
@@ -1445,7 +1515,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
         Ok((0..len)
             .map(|b| {
                 let distribution = softmax(
-                    logits.slice(s![b, ..]).to_owned() + mask.clone().into_dyn(),
+                    token_logits.slice(s![b, ..]).to_owned() + mask.clone().into_dyn(),
                     Axis(0),
                 );
                 let mut with_prob: Vec<(&str, f32)> = language_tokens

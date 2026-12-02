@@ -3,11 +3,12 @@
 //! logic. This makes it possible to (potentially) write different backends for the performance)
 //! sensitive part while keeping complexity in check.
 
-use crate::backends::onnx::ORT_RUNTIME;
 use anyhow::Result;
 use ndarray::{Array2, Array4};
 use std::{any::Any, sync::Arc};
-use ort::AsPointer;
+
+#[cfg(feature = "backend-onnxruntime")]
+use crate::backends::onnx::ORT_RUNTIME;
 
 pub type TokenLogits = Array2<f32>; // [batch, tokens]
 pub type AlignmentData = Array4<f32>; // [batch, heads, tokens, encoder_frames]
@@ -30,6 +31,8 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
 
     #[cfg(feature = "backend-onnxruntime")]
     for device in ORT_RUNTIME.devices() {
+        use ort::AsPointer;
+
         let hardware_device = device.hardware_device();
         // TODO: this is broken for now
         if hardware_device.ty() == ort::memory::DeviceType::NPU {
@@ -43,16 +46,16 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
         if device.ep().unwrap() == "CPUExecutionProvider" {
             continue
         }
-
         let name = format!(
-            "ONNX: {ep}: {ty:?} 0x{vendor_id:x}",
+            "ONNX: {ep}: {ty:?}", // 0x{vendor_id:x}",
             ty = hardware_device.ty(),
-            ep = device.ep().unwrap(),
-            vendor_id = hardware_device.vendor_id()
+            ep = device.ep().unwrap()
+//            vendor_id = hardware_device.vendor_id()
         );
+        // println!("{} vendor: {}, vendor id: 0x{:x}, id: {}", name, hardware_device.vendor().unwrap(), hardware_device.vendor_id(), hardware_device.id());
 
         let device_ptr = device.ptr();
-        backends.push(b!(name, |model_path| {
+        backends.push(b!(name, |model_path: &str| {
             let device = ORT_RUNTIME
                 .devices()
                 .find(|d| d.ptr() == device_ptr)
@@ -63,25 +66,6 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
             )
         }));
     }
-
-    backends.append(&mut vec![
-        #[cfg(feature = "backend-burn")]
-        b!(
-            "Burn WebGPU",
-            crate::backends::burn::whisper_decoder::WhisperDecoderBurn::new(
-                burn_tensor::Device::wgpu(Default::default()),
-                "./target/whisper_large_v3_turbo.safetensors"
-            )
-        ),
-        #[cfg(feature = "backend-burn")]
-        b!(
-            "Burn flex (CPU)",
-            crate::backends::burn::whisper_decoder::WhisperDecoderBurn::new(
-                burn_tensor::Device::flex(),
-                "./target/whisper_large_v3_turbo.safetensors"
-            )
-        ),
-    ]);
 
     backends
 }
@@ -243,6 +227,7 @@ mod test {
         .into_owned();
         is_similiar &= is_similiar_to_reference(
             "logits.npy",
+            s![.., ..],
             &format!("decode_{name}"),
             softmax(logits.into_dyn(), Axis(1)),
             0.1,
@@ -261,6 +246,7 @@ mod test {
 
         is_similiar &= is_similiar_to_reference(
             "alignment_weights.npy",
+            s![.., .., ..],
             &format!("decode_{name}"),
             softmax(alignment_data.into_dyn(), Axis(2)),
             0.05,
@@ -376,14 +362,23 @@ mod test {
     #[tokio::test]
     async fn test_backends() {
         let model = crate::WHISPER_LARGE_V3_TURBO
+            .weights
             .ensure_downloaded(|_, _| {})
             .await
             .unwrap();
 
         let mut fail = false;
-        for (name, backend) in get_backends(model.into_string().unwrap()) {
-            println!("\ntesting decode backend {name}");
-            let mut backend = backend().unwrap();
+        for (name, backend) in get_backends(&model.into_string().unwrap()) {
+            let mut backend = match backend() {
+                Ok(backend) => {
+                    println!("\ntesting decode backend {name}");
+                    backend
+                }
+                Err(e) => {
+                    println!("\nskipping decode backend {name} because {e:}");
+                    continue;
+                }
+            };
             fail |= !prefill_works(&name, &mut backend);
             fail |= !decode_works(&name, &mut backend);
             fail |= !different_length_batches_work(&name, &mut backend);

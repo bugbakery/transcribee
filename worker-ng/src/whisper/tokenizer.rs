@@ -147,11 +147,10 @@ impl Tokenizer {
             .map(|encoding| encoding.get_ids().iter().map(|id| *id as i64).collect())
     }
 
-    pub fn decode(&self, ids: impl IntoIterator<Item = i64>) -> Result<String> {
-        let ids_u32: Vec<_> = ids.into_iter().map(|v| *v as u32).collect();
+    pub fn decode(&self, ids: impl IntoIterator<Item = i64>) -> String {
+        let ids_u32: Vec<_> = ids.into_iter().map(|v| v as u32).collect();
         self.tokenizer
-            .decode(&ids_u32, false)
-            .map_err(|e| anyhow!("{e}"))
+            .decode(&ids_u32, false).expect("tokenizer never fails :)")
     }
 
     pub fn encode_single(&self, text: &str) -> Result<i64> {

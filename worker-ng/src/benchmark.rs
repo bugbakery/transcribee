@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::whisper::{decoder, encoder, models::WhisperModelFiles};
+use crate::whisper::{decoder, models::WhisperModelFiles};
 use anyhow::Result;
 use ndarray::Array2;
 use tokio::spawn;
