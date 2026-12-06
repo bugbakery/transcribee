@@ -625,7 +625,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
             // this assumes that combine decoded takes as much as possible from with_context
             with_context.combine_decoded(
                 &without_context,
-                offset_in_with_context,
+                offset_in_with_context + overlap_len - 1,
                 offset_in_without_context,
             )
         }
