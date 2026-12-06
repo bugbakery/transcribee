@@ -44,13 +44,12 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
         }
         // TODO: whats the preference for these vs others?
         if device.ep().unwrap() == "CPUExecutionProvider" {
-            continue
+            continue;
         }
         let name = format!(
             "ONNX: {ep}: {ty:?}", // 0x{vendor_id:x}",
             ty = hardware_device.ty(),
-            ep = device.ep().unwrap()
-//            vendor_id = hardware_device.vendor_id()
+            ep = device.ep().unwrap() //            vendor_id = hardware_device.vendor_id()
         );
         // println!("{} vendor: {}, vendor id: 0x{:x}, id: {}", name, hardware_device.vendor().unwrap(), hardware_device.vendor_id(), hardware_device.id());
 
@@ -60,10 +59,7 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
                 .devices()
                 .find(|d| d.ptr() == device_ptr)
                 .unwrap();
-            crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(
-                device,
-                model_path,
-            )
+            crate::backends::onnx::whisper_decoder::WhisperDecoderOrt::new(device, model_path)
         }));
     }
 

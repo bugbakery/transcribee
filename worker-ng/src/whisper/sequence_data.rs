@@ -375,7 +375,7 @@ impl SequenceData {
         let mut to_return = self.with_new_id();
         let is_punct = whisper.punct_tokens.contains(&token);
 
-        let token_data =TokenData {
+        let token_data = TokenData {
             token,
             logprob,
             naive_token_time: Some(Self::next_naive_token_time(
@@ -434,7 +434,8 @@ impl SequenceData {
 
         let mut previous_naive_time = 0.0;
         for (token_data, alignment_data) in to_return
-            .all_token_data_mut().skip(1)
+            .all_token_data_mut()
+            .skip(1)
             .zip(alignment_data.axis_iter(Axis(1)))
         {
             previous_naive_time = Self::next_naive_token_time(previous_naive_time, alignment_data);

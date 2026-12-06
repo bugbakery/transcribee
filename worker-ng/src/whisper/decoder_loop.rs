@@ -285,7 +285,9 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 .filter(|(_, x)| x.can_process())
                 // slowly ramp up paralellism to get the first bars with less latency and later full throughput
                 .take(
-                    self.whisper.max_parallel_chunks.min(i.saturating_sub(1).max(1)),
+                    self.whisper
+                        .max_parallel_chunks
+                        .min(i.saturating_sub(1).max(1)),
                 )
                 .map(|(i, _)| i)
                 .collect();
@@ -486,7 +488,10 @@ impl<'w> WhisperTranscriptionSession<'w> {
             &mut beam_with_context,
             &mut beam_without_context,
             &mut next_beam,
-        ].into_iter().flatten() {
+        ]
+        .into_iter()
+        .flatten()
+        {
             beam.sort_by(|a, b| {
                 b.logprob_sum_normalized()
                     .total_cmp(&a.logprob_sum_normalized())
@@ -1049,9 +1054,10 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 if i == 0 {
                     // peel off one token of the most likely candidate if it is punctuation
                     if let Some(last_token) = candidate.decoded_tokens().last()
-                        && self.whisper.punct_tokens.contains(&last_token) {
-                            add_candidate(1, 0.9);
-                        }
+                        && self.whisper.punct_tokens.contains(&last_token)
+                    {
+                        add_candidate(1, 0.9);
+                    }
 
                     // peel of one word of the most likely sequence
                     // (because the last word is sometimes bullshit when it is cut off in the middle)
