@@ -279,7 +279,7 @@ mod test {
         let mut alignment_vecs = vec![vec![]; sequences.len()];
         for round in 0.. {
             let mut input_idx = vec![];
-            for (s_idx, s) in sequences.iter_mut().enumerate() {
+            for (s_idx, _) in sequences.iter_mut().enumerate() {
                 let sequence_length = round + start_lengths[s_idx];
                 if sequence_length < reference_tokens.len() {
                     input_idx.push(s_idx);

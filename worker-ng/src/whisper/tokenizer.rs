@@ -140,6 +140,7 @@ impl Tokenizer {
     expose_static_token!(endoftext);
     expose_static_token!(nospeech);
 
+    #[allow(unused)]
     pub fn encode(&self, text: &str) -> Result<Vec<i64>> {
         self.tokenizer
             .encode_fast(text, false)
@@ -162,8 +163,8 @@ impl Tokenizer {
         }
     }
 
-    pub fn decode_single(&self, id: i64) -> Result<String> {
-        self.decode(&[id])
+    pub fn decode_single(&self, id: i64) -> String {
+        self.decode(std::iter::once(id))
     }
 
     pub fn sot_sequence(&self, lang: &str) -> Result<Vec<i64>> {
@@ -188,7 +189,7 @@ impl Tokenizer {
     pub fn special_tokens_mask(&self, allow: &[i64]) -> Array1<f32> {
         let mut locked = self.special_tokens_mask.lock().unwrap();
         if locked.is_none() {
-            let mask = self.generate_mask(|t| !self.decode_single(t).unwrap().contains("<|"));
+            let mask = self.generate_mask(|t| !self.decode_single(t).contains("<|"));
             locked.replace(mask);
         }
         let mut to_return = locked.as_ref().unwrap().clone();
@@ -204,7 +205,7 @@ impl Tokenizer {
             let supress = "\" # ( ) * + / : ; < = > @ [ \\ ] ^ _ ` { | } ~ 「 」 『 << >> <<< >>> -- --- -( -[ (' (\" (( )) ((( ))) [[ ]] {{ }}";
 
             let mut mask = self.generate_mask(|t| {
-                let decoded = self.decode_single(t).unwrap();
+                let decoded = self.decode_single(t);
                 !supress.split(" ").any(|supress| decoded.contains(supress))
                     || decoded.contains("<|")
             });
@@ -217,11 +218,5 @@ impl Tokenizer {
         locked.as_ref().unwrap().clone()
     }
 
-    pub fn is_special(&self, tok: i64) -> bool {
-        self
-            .decode_single(tok)
-            .unwrap()
-            .contains("<|")
 
-    }
 }

@@ -1,6 +1,3 @@
-use std::iter::Chain;
-
-
 /// returns (offset_in_a, offset_in_b, length)
 pub fn longest_common_substring<T: Eq + std::fmt::Debug>(a: &[T], b: &[T]) -> (usize, usize, usize) {
     for b_len in (1..=b.len()).rev() {
@@ -13,7 +10,7 @@ pub fn longest_common_substring<T: Eq + std::fmt::Debug>(a: &[T], b: &[T]) -> (u
         }
     }
 
-    return (0, 0, 0)
+    (0, 0, 0)
 }
 
 pub fn argmax<T: PartialOrd>(i: impl Iterator<Item = T>) -> Option<usize> {

@@ -37,7 +37,7 @@ use tracing::{Level, event, instrument};
 pub struct WhisperModel {
     encoder: DynWhisperEncoderBackend,
     decoder: DynWhisperDecoderBackend,
-    tokenizer: Tokenizer,
+    pub tokenizer: Tokenizer,
 
     beam_width: usize,
     reset_after_x_bars: usize,
@@ -48,9 +48,9 @@ pub struct WhisperModel {
     beamsearch_early_prune_max_decision_postpone: usize,
     max_tokens_without_timing_progress: usize,
 
-    primer: Vec<i64>,
+    pub primer: Vec<i64>,
     punct_chars: Vec<char>,
-    punct_tokens: Vec<i64>,
+    pub punct_tokens: Vec<i64>,
     nudge_towards_punct_delay: usize,
     nudge_towards_punct_rate: f32,
 
@@ -58,7 +58,7 @@ pub struct WhisperModel {
 }
 impl WhisperModel {
     const MAX_DECODER_TOKENS: usize = 448;
-    const MAX_CONTEXT_LEN: usize = 50;
+    pub const MAX_CONTEXT_LEN: usize = 50;
 
     pub fn new(
         encoder: DynWhisperEncoderBackend,
@@ -73,7 +73,7 @@ impl WhisperModel {
             .filter(|t| {
                 punct_chars
                     .iter()
-                    .any(|p| tokenizer.decode_single(*t).unwrap().contains(*p))
+                    .any(|p| tokenizer.decode_single(*t).contains(*p))
             })
             .collect();
 
@@ -285,7 +285,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 .filter(|(_, x)| x.can_process())
                 // slowly ramp up paralellism to get the first bars with less latency and later full throughput
                 .take(
-                    self.whisper.max_parallel_chunks, // .min(i.saturating_sub(1).max(1)),
+                    self.whisper.max_parallel_chunks.min(i.saturating_sub(1).max(1)),
                 )
                 .map(|(i, _)| i)
                 .collect();
@@ -486,13 +486,11 @@ impl<'w> WhisperTranscriptionSession<'w> {
             &mut beam_with_context,
             &mut beam_without_context,
             &mut next_beam,
-        ] {
-            if let Some(beam) = beam {
-                beam.sort_by(|a, b| {
-                    b.logprob_sum_normalized()
-                        .total_cmp(&a.logprob_sum_normalized())
-                });
-            }
+        ].into_iter().flatten() {
+            beam.sort_by(|a, b| {
+                b.logprob_sum_normalized()
+                    .total_cmp(&a.logprob_sum_normalized())
+            });
         }
 
         let next_beam_parent = next_beam.map(|next_beam| {
@@ -641,7 +639,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
     ) -> Result<Vec<Atom>> {
         let chunk = &self.chunks[chunk_idx];
         let preprocessed = preprocess_alignment_data(
-            sequence_data.alignment_data_for_decoded()?,
+            sequence_data.alignment_data_for_decoded(),
             ((chunk.end - chunk.start) * 1500. / 30.) as usize,
         );
         let alignment = calculate_alignment(preprocessed.clone())?;
@@ -653,11 +651,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
             .decoded_token_data()
             .zip(alignment.iter().tuple_windows())
         {
-            let text = self
-                .whisper
-                .tokenizer
-                .decode_single(token_data.token)
-                .unwrap();
+            let text = self.whisper.tokenizer.decode_single(token_data.token);
             let start = *start as f32 / 1500. * 30. + chunk.start;
             let end = *end as f32 / 1500. * 30. + chunk.start;
             let conf = token_data.logprob.exp();
@@ -984,25 +978,22 @@ impl<'w> WhisperTranscriptionSession<'w> {
         for input in inputs {
             let chunk_idx = input.chunk_idx;
             let chunk_beam = match &input.previous_chunk_beam {
-                Some(previous_chunk_beam) => {
-                    previous_chunk_beam
-                        .iter()
-                        .map(|candidate| {
-                            candidate.into_prompt_for_next(
-                                &self.whisper.tokenizer,
-                                &self.whisper.primer,
-                                self.language.as_ref().unwrap(),
-                                input.previous_chunk_duration_without_overlap,
-                            )
-                        })
-                        .collect_vec()
-                }
+                Some(previous_chunk_beam) => previous_chunk_beam
+                    .iter()
+                    .map(|candidate| {
+                        candidate.as_prompt_for_next(
+                            self.whisper,
+                            self.language.as_ref().unwrap(),
+                            input.previous_chunk_duration_without_overlap,
+                        )
+                    })
+                    .collect_vec(),
                 None => {
                     // this chunks has no context, so create a sequence data with empty context
                     vec![SequenceData::empty_context(
                         &self.whisper.tokenizer,
                         &self.whisper.primer,
-                        &self.language.as_ref().unwrap()
+                        self.language.as_ref().unwrap(),
                     )]
                 }
             };
@@ -1037,9 +1028,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
             let mut candidates = vec![];
             for (i, candidate) in beam.iter().enumerate() {
                 let mut add_candidate = |peel: usize, last_token_penalty: f32| {
-                    let mut new_seq = candidate
-                        .with_decoded_peeled(peel)
-                        .with_penalty(last_token_penalty);
+                    let new_seq = candidate.with_decoded_peeled(peel, last_token_penalty);
                     event!(
                         Level::DEBUG,
                         chunk_idx,
@@ -1058,20 +1047,15 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 // and an extra candidate with the last word removed
                 if i == 0 {
                     // peel off one token of the most likely candidate if it is punctuation
-                    if let Some(last_token) = candidate.decoded_tokens().last() {
-                        if self.whisper.punct_tokens.contains(&last_token) {
+                    if let Some(last_token) = candidate.decoded_tokens().last()
+                        && self.whisper.punct_tokens.contains(&last_token) {
                             add_candidate(1, 0.9);
                         }
-                    }
 
                     // peel of one word of the most likely sequence
                     // (because the last word is sometimes bullshit when it is cut off in the middle)
                     let to_peel = candidate.decoded_tokens().rev().position(|token| {
-                        self.whisper
-                            .tokenizer
-                            .decode_single(token)
-                            .unwrap()
-                            .starts_with(" ")
+                        self.whisper.tokenizer.decode_single(token).starts_with(" ")
                     });
 
                     if let Some(to_peel) = to_peel {
@@ -1110,7 +1094,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
         &mut self,
         inputs: &[TranscribeChunkInput],
     ) -> Result<Vec<Vec<SequenceData>>> {
-        #[derive(Clone, Debug)]
+        #[derive(Clone)]
         struct Chunk {
             chunk_idx: usize,
             audio: AudioChunkHandle,
@@ -1118,22 +1102,22 @@ impl<'w> WhisperTranscriptionSession<'w> {
         }
 
         let mut chunks = inputs
-            .into_iter()
+            .iter()
             .map(|input| Chunk {
                 chunk_idx: input.chunk_idx,
                 audio: input.audio.clone(),
                 beam: input
                     .chunk_beam
-                    .into_iter()
+                    .iter()
                     .map(|candidate| {
                         (
                             self.whisper
                                 .decoder
                                 .register_sequence(&candidate.all_tokens().collect_vec()),
-                            candidate,
+                            candidate.clone(),
                         )
                     })
-                    .collect(),
+                    .collect_vec(),
             })
             .collect_vec();
 
@@ -1141,7 +1125,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
         for i in 0.. {
             let decoder_input: Vec<_> = chunks
                 .iter()
-                .zip(finished)
+                .zip(&mut finished.iter_mut())
                 // Stop beam search for this beam, if we found #beam_width finished
                 // candidates
                 .filter(|(_chunk, finished)| finished.len() < self.whisper.beam_width)
@@ -1191,11 +1175,10 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 nospeech_and_endoftext
             }) + self.whisper.tokenizer.non_speech_tokens_mask();
 
-            let mut next_chunks = chunks.clone();
             let mut result_idx = 0;
-            chunks = chunks.into_iter().zip(finished).flat_map(|(chunk, finished)| {
+            chunks = chunks.into_iter().zip(finished.iter_mut()).map(|(mut chunk, finished)| {
                 if finished.len() >= self.whisper.beam_width {
-                    return None
+                    return chunk
                 }
                 // inside this for loop happens beam search
                 struct TopNEntry {
@@ -1203,16 +1186,17 @@ impl<'w> WhisperTranscriptionSession<'w> {
                     token: i64,
                     token_prob: f32,
                     eot_prob: f32 // TODO: this technically could live outside of the top n vec, if we store it sideband
-                };
+                }
 
                 let mut best: TopNVec<TopNEntry> =
                     TopNVec::new(self.whisper.beam_width);
 
                 let result_base = result_idx;
                 for (candidate_idx, (_, sequence_data)) in  chunk.beam.iter().enumerate() {
-                    let last_token_idx = if i == 0 { sequence_data.len() - 1 } else { 0 };
                     let mut result_slice =
                         token_logits.slice(s![result_idx, ..]).to_owned();
+                    result_slice = result_slice + mask.view();
+
                     if sequence_data.tokens_since_last_punct()
                         > self.whisper.nudge_towards_punct_delay
                     {
@@ -1229,10 +1213,8 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         softmax(result_slice.into_dyn(), Axis(0)).into_dimensionality().unwrap();
 
                     let eot_prob = token_probs[self.whisper.tokenizer.endoftext() as usize];
-                    let seq_base_logprob = sequence_data.logprob_sum();
-                    let seq_len = (&sequence_data.len() + 1) as f32;
                     for (token, &token_prob) in token_probs.iter().enumerate() {
-                        let total_logprob = (seq_base_logprob + token_prob.ln()) / seq_len;
+                        let total_logprob = sequence_data.logprob_sum_normalized_with_token_appended(token_prob.ln());
                         best.insert(
                             total_logprob,
                             TopNEntry { candidate_idx, token: token as i64, token_prob, eot_prob },
@@ -1252,7 +1234,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 let best_token_prob = best
                     .data
                     .iter()
-                    .map(|(score, entry)| entry.token_prob)
+                    .map(|(_score, entry)| entry.token_prob)
                     .max_by(|a, b| a.total_cmp(b))
                     .unwrap_or(0.0);
 
@@ -1260,26 +1242,25 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 for (score, TopNEntry {candidate_idx, token, token_prob, eot_prob}) in best.data {
                     let result_idx = result_base + candidate_idx;
 
-                    let (sequence_handle, last_sequence_data) = chunk.beam[candidate_idx];
-
+                    let (sequence_handle, last_sequence_data) = chunk.beam[candidate_idx].clone();
 
                     let next_sequence_data;
-                    let next_token_alignment_data;
-                    if i == 0 {
-                        let prefill_alignment_data = alignment_data.slice(s![result_idx, ..last_sequence_data.len() - 1, 0, ..]);
+
+                    let next_token_alignment_data = if i == 0 {
+                        let prefill_alignment_data = alignment_data.slice(s![result_idx, .., ..last_sequence_data.len() - 1, ..]);
                         next_sequence_data = last_sequence_data.with_prefill_alignment_filled(prefill_alignment_data);
-                        next_token_alignment_data = alignment_data.slice(s![result_idx, .., last_sequence_data.len(), ..])
+                        alignment_data.slice(s![result_idx, .., last_sequence_data.len() - 1, ..])
                     } else {
                         next_sequence_data = last_sequence_data;
-                        next_token_alignment_data =alignment_data.slice(s![result_idx, .., 0, ..])
+                        alignment_data.slice(s![result_idx, .., 0, ..])
                     };
-
 
                     let next_sequence_data = next_sequence_data.with_decoded_token_appended(
                         token,
                         token_prob,
                         eot_prob,
-                        next_token_alignment_data.to_owned()
+                        next_token_alignment_data.to_owned(),
+                        self.whisper
                     );
 
                     let next_seq = self.whisper.decoder.append_token_to_sequence(&sequence_handle, token).unwrap();
@@ -1330,7 +1311,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                             let eot_probs =
                                 next_sequence_data.decoded_eot_prob().rev().take(self.whisper.max_tokens_without_timing_progress).rev();
                             let argmax = util::argmax(eot_probs).unwrap();
-                            let cut_sequence = next_sequence_data.with_decoded_util(argmax);
+                            let cut_sequence = next_sequence_data.with_decoded_split_off(argmax + 1, 0.0);
                             event!(
                                 Level::TRACE,
                                 chunk_idx = chunk.chunk_idx,
@@ -1431,7 +1412,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         .iter()
                         .map(|(_, sequence_data)| sequence_data)
                         .filter(|candidate| {
-                            let candidate_sibling_tokens = prospective_candidate.all_tokens()
+                            let candidate_sibling_tokens = candidate.all_tokens()
                                 .rev().take(self.whisper.beamsearch_early_prune_max_decision_postpone).collect_vec();
                             candidate_sibling_tokens == sibling_tokens
                         });
@@ -1441,7 +1422,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                 .total_cmp(&b.logprob_sum_normalized())
                         })
                         .unwrap();
-                    let keep = (best_sibling.handle() == prospective_candidate.handle()) || (sibling_tokens.len() == 0);
+                    let keep = (best_sibling.handle() == prospective_candidate.handle()) || (sibling_tokens.is_empty());
                     if keep {
                         event!(
                             Level::TRACE,
@@ -1470,7 +1451,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 });
 
                 chunk.beam = next_beam;
-                Some(chunk)
+                chunk
             }).collect();
         }
 

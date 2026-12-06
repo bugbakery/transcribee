@@ -139,7 +139,9 @@ pub fn compute_mel(mut samples: Vec<f32>) -> Result<Array2<f32>> {
 
 #[cfg(test)]
 mod test {
-    use super::*;
+    use ndarray::s;
+
+use super::*;
     use crate::{audio_reader::AudioReader, whisper::reference::is_similiar_to_reference};
 
     #[tokio::test]
@@ -148,6 +150,7 @@ mod test {
         let mel = compute_mel(ar.get(0..ar.len()).unwrap().to_vec()).unwrap();
         assert!(is_similiar_to_reference(
             "mel.npy",
+            s![.., ..],
             "ours",
             mel.into_dyn(),
             0.01
