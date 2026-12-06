@@ -1,6 +1,6 @@
-use ort::{environment::Environment, AsPointer, device::Device};
-use tracing::{Level, event};
+use ort::{AsPointer, device::Device, environment::Environment};
 use std::sync::LazyLock;
+use tracing::{Level, event};
 
 pub mod whisper_decoder;
 pub mod whisper_encoder;

@@ -46,13 +46,13 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperEncoderBackendFacto
         }
         // TODO: whats the preference for these vs others?
         if device.ep().unwrap() == "CPUExecutionProvider" {
-            continue
+            continue;
         }
         let name = format!(
             "ONNX: {ep}: {ty:?}", // 0x{vendor_id:x}",
             ty = hardware_device.ty(),
             ep = device.ep().unwrap(),
-//            vendor_id = hardware_device.vendor_id()
+            //            vendor_id = hardware_device.vendor_id()
         );
         //println!("{} vendor: {}, vendor id: 0x{:x}, id: {}", name, hardware_device.vendor().unwrap(), hardware_device.vendor_id(), hardware_device.id());
 
@@ -62,10 +62,7 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperEncoderBackendFacto
                 .devices()
                 .find(|d| d.ptr() == device_ptr)
                 .unwrap();
-            crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(
-                device,
-                model_path,
-            )
+            crate::backends::onnx::whisper_encoder::WhisperEncoderOrt::new(device, model_path)
         }));
     }
 
@@ -141,7 +138,7 @@ pub fn compute_mel(mut samples: Vec<f32>) -> Result<Array2<f32>> {
 mod test {
     use ndarray::s;
 
-use super::*;
+    use super::*;
     use crate::{audio_reader::AudioReader, whisper::reference::is_similiar_to_reference};
 
     #[tokio::test]

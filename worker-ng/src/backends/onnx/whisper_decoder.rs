@@ -2,10 +2,10 @@
 
 use super::{ORT_RUNTIME, ensure_with_cpu};
 use crate::whisper::{
-    handle::Handle,
     decoder::{
         AlignmentData, AudioChunkHandle, SequenceHandle, TokenLogits, WhisperDecoderBackend,
     },
+    handle::Handle,
 };
 use anyhow::{Context, Result, bail, format_err};
 use half::f16;
@@ -58,11 +58,19 @@ impl WhisperDecoderOrt {
     pub fn new(device: Device<'_>, model_path: &str) -> Result<Self> {
         let mem_info_on_device = Self::memory_info_on_device(&device)?;
         let options = vec![
-            ("WebGpuExecutionProvider.adapterIndex".to_string(), "0".to_string()),
-            ("WebGpuExecutionProvider.storageBufferCacheMode".to_string(), "disabled".to_string()),
-            ("WebGpuExecutionProvider.uniformBufferCacheMode".to_string(), "disabled".to_string()),
+            (
+                "WebGpuExecutionProvider.adapterIndex".to_string(),
+                "0".to_string(),
+            ),
+            (
+                "WebGpuExecutionProvider.storageBufferCacheMode".to_string(),
+                "disabled".to_string(),
+            ),
+            (
+                "WebGpuExecutionProvider.uniformBufferCacheMode".to_string(),
+                "disabled".to_string(),
+            ),
         ];
-
 
         let model = Session::builder(&ORT_RUNTIME)?
             .with_config_entry("session.execution_order", "memory_efficient")
@@ -177,7 +185,11 @@ impl WhisperDecoderBackend for WhisperDecoderOrt {
                 .is_none()
         });
         if is_prefill {
-            KvCache::add_prefill_to_ort_bindings(&mut binding, batch_size, self.mem_info_on_device.clone())?;
+            KvCache::add_prefill_to_ort_bindings(
+                &mut binding,
+                batch_size,
+                self.mem_info_on_device.clone(),
+            )?;
 
             let max_sequence_len = inputs
                 .iter()
@@ -460,7 +472,11 @@ impl KvCache {
         })
     }
 
-    pub fn add_prefill_to_ort_bindings(binding: &mut IoBinding, batch_size: usize, memory_info_on_device: MemoryInfo<'static>) -> Result<()> {
+    pub fn add_prefill_to_ort_bindings(
+        binding: &mut IoBinding,
+        batch_size: usize,
+        memory_info_on_device: MemoryInfo<'static>,
+    ) -> Result<()> {
         for i in 0..4 {
             for name in [
                 format!("block.{i}.attn.key"),

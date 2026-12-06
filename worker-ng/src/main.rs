@@ -29,9 +29,12 @@ async fn main() -> Result<()> {
         )
         .with(venator::Venator::default())
         // to view in perfetto: SELECT EXTRACT_ARG(arg_set_id, 'debug.message'), EXTRACT_ARG(arg_set_id, 'debug.chunk_idx') FROM INSTANT
-        .with(tracing_perfetto::PerfettoLayer::new(std::sync::Mutex::new(
-            std::fs::File::create("target/trace.pftrace").unwrap(),
-        )).with_debug_annotations(true))
+        .with(
+            tracing_perfetto::PerfettoLayer::new(std::sync::Mutex::new(
+                std::fs::File::create("target/trace.pftrace").unwrap(),
+            ))
+            .with_debug_annotations(true),
+        )
         .init();
 
     #[cfg(not(feature = "debug-logging"))]
