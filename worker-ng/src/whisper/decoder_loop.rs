@@ -649,7 +649,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
         let mut atoms = vec![];
         for (token_data, (start, end)) in sequence_data
             .decoded_token_data()
-            .zip(alignment.iter().tuple_windows())
+            .zip(alignment.iter().skip(1).tuple_windows())
         {
             let text = self.whisper.tokenizer.decode_single(token_data.token);
             let start = *start as f32 / 1500. * 30. + chunk.start;
