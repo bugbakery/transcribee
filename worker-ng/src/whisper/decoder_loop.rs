@@ -654,10 +654,11 @@ impl<'w> WhisperTranscriptionSession<'w> {
             let text = self.whisper.tokenizer.decode_single(token_data.token);
             let start = *start as f32 / 1500. * 30. + chunk.start;
             let end = *end as f32 / 1500. * 30. + chunk.start;
+
             let conf = token_data.logprob.exp();
             if let Some(word) = text.strip_prefix(char::is_whitespace) {
-                // for tokens beginning with whitespace, we strip of the whtespace into a seperate
-                // untimed token and use vad data to shrik the time of the rest on the left side
+                // for tokens beginning with whitespace, we strip off the whitespace into a seperate
+                // untimed token and use vad data to shrink the time of the rest on the left side
                 atoms.push(Atom {
                     text: text[..text.len() - word.len()].to_string(),
                     conf,
@@ -680,7 +681,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         }
                         false
                     })
-                    .map(|(i, _)| i as f32 / 1500. * 30.);
+                    .map(|(i, _)| i as f32 / self.vad_sample_rate);
 
                 atoms.push(Atom {
                     conf,
@@ -715,7 +716,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         }
                         false
                     })
-                    .map(|(i, _)| i as f32 / 1500. * 30.);
+                    .map(|(i, _)| i as f32 / self.vad_sample_rate);
                 *last_end += split_time.unwrap_or(0.0);
 
                 atoms.push(Atom {
