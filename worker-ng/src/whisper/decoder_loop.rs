@@ -1398,7 +1398,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 // by looking at every beam that has 10 equal tokens at the end.
                 // This is however not really what the goal of this is.
                 next_beam.retain(|(_, prospective_candidate)| {
-                    if prospective_candidate.decoded_tokens().count()
+                    if prospective_candidate.tokens_without_special().count()
                         < self.whisper.beamsearch_early_prune_max_decision_postpone
                     {
                         event!(
@@ -1413,13 +1413,13 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         self.timing_helper.not_pruned += 1;
                         return true;
                     };
-                    let sibling_tokens = prospective_candidate.all_tokens()
+                    let sibling_tokens = prospective_candidate.tokens_without_special()
                         .rev().take(self.whisper.beamsearch_early_prune_max_decision_postpone).collect_vec();
                     let siblings = next_beam_clone
                         .iter()
                         .map(|(_, sequence_data)| sequence_data)
                         .filter(|candidate| {
-                            let candidate_sibling_tokens = candidate.all_tokens()
+                            let candidate_sibling_tokens = candidate.tokens_without_special()
                                 .rev().take(self.whisper.beamsearch_early_prune_max_decision_postpone).collect_vec();
                             candidate_sibling_tokens == sibling_tokens
                         });

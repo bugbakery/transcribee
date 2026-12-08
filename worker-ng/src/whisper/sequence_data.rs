@@ -521,6 +521,17 @@ impl SequenceData {
             .chain(self.overlap_context.iter())
     }
 
+    pub fn tokens_data_without_special(&self) -> impl DoubleEndedIterator<Item = &TokenData> {
+        self.non_overlap_context
+            .iter()
+            .chain(self.overlap_context.iter())
+            .chain(self.decoded.iter())
+    }
+
+    pub fn tokens_without_special(&self) -> impl DoubleEndedIterator<Item = i64> {
+        self.tokens_data_without_special().map(|d| d.token)
+    }
+
     pub fn all_tokens(&self) -> impl DoubleEndedIterator<Item = i64> {
         self.all_token_data().map(|d| d.token)
     }
