@@ -1264,7 +1264,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
 
                     let next_sequence_data = next_sequence_data.with_decoded_token_appended(
                         token,
-                        token_prob,
+                        token_prob.ln(),
                         eot_prob,
                         next_token_alignment_data.to_owned(),
                         self.whisper
