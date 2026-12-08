@@ -1415,15 +1415,20 @@ impl<'w> WhisperTranscriptionSession<'w> {
                     };
                     let sibling_tokens = prospective_candidate.tokens_without_special()
                         .rev().take(self.whisper.beamsearch_early_prune_max_decision_postpone).collect_vec();
-                    let siblings = next_beam_clone
-                        .iter()
-                        .map(|(_, sequence_data)| sequence_data)
-                        .filter(|candidate| {
+
+                    let mut siblings = vec![];
+                    for (_, candidate) in &next_beam_clone {
+                        for strip_cnt in 0..5 {
                             let candidate_sibling_tokens = candidate.tokens_without_special()
-                                .rev().take(self.whisper.beamsearch_early_prune_max_decision_postpone).collect_vec();
-                            candidate_sibling_tokens == sibling_tokens
-                        });
+                                .rev().skip(strip_cnt).take(self.whisper.beamsearch_early_prune_max_decision_postpone);
+                            if sibling_tokens.iter().zip(candidate_sibling_tokens).all(|(a, b)| *a == b) {
+                                siblings.push(candidate);
+                                break;
+                            }
+                        }
+                    }
                     let best_sibling = siblings
+                        .iter()
                         .max_by(|a, b| {
                             a.logprob_sum_normalized()
                                 .total_cmp(&b.logprob_sum_normalized())
