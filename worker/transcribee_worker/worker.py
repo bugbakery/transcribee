@@ -461,13 +461,22 @@ class Worker:
                     asyncio_task = asyncio.create_task(
                         self.perform_task(task_description)
                     )
+                    task_deleted = False
                     while not asyncio_task.done():
                         should_continue = self.keepalive(task_description.id)
                         if not should_continue:
+                            task_deleted = True
                             asyncio_task.cancel()
                             logging.info("canceling task!")
                         await asyncio.sleep(1)
-                    task_result = await asyncio_task
+                    try:
+                        task_result = await asyncio_task
+                    except asyncio.CancelledError:
+                        if not task_deleted:
+                            raise
+                        logging.info("Task was deleted, skipping")
+                        self.tmpdir = None
+                        return False
                     logging.info(f"Worker returned: {task_result=}")
                     if mark_completed:
                         self.mark_completed(
