@@ -84,6 +84,10 @@
             pkgs.redis
 
             pkgs.glibcLocales
+
+            # needed for core
+            pkgs.lld
+            pkgs.wasm-pack
           ] ++ pkgs.lib.optionals (!pkgs.stdenv.isDarwin) [
             # required by desktop
             pkgs.libsoup_3
