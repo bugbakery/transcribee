@@ -1,7 +1,8 @@
 use std::time::Instant;
 
-use crate::whisper::{decoder, models::WhisperModelFiles};
+use crate::whisper::{decoder, encoder, models::WhisperModelFiles};
 use anyhow::Result;
+use itertools::Itertools;
 use ndarray::Array2;
 use tokio::spawn;
 use tracing::{Level, event};
@@ -17,7 +18,7 @@ pub async fn benchmark_whisper(model_files: &WhisperModelFiles) -> Result<()> {
         };
         println!("benchmarking decoder {}...", name);
         let mut chunk = None;
-        let (min, mean, max) = benchmark(1, || {
+        let (min, mean, max) = benchmark(10, || {
             let dummy_data = Array2::zeros((1500, 1280));
             chunk = Some(
                 backend
@@ -28,13 +29,15 @@ pub async fn benchmark_whisper(model_files: &WhisperModelFiles) -> Result<()> {
         println!("-> register_encoded_audio_chunks \t min={min:.1} mean={mean:.1} max={max:.1}");
         report_benchmark_result(&name, "register_encoded_audio_chunks", mean).await?;
         let chunk = chunk.unwrap().remove(0);
-        for batch in [7 * 10] {
-            for len in [100] {
-                let seq = backend.register_sequence(&vec![0i64; len]);
-                let (min, mean, max) = benchmark(1, || {
-                    backend
-                        .forward(&vec![(chunk.clone(), seq.clone()); batch])
-                        .unwrap();
+        for batch in [1, 2, 3, 4] {
+            for len in [100, 200] {
+                let (min, mean, max) = benchmark_with_setup(10, || {
+                    let inputs = (0..batch)
+                        .map(|_| (chunk.clone(), backend.register_sequence(&vec![0i64; len])))
+                        .collect_vec();
+                    let start = Instant::now();
+                    backend.forward(&inputs).unwrap();
+                    start.elapsed().as_secs_f32()
                 });
                 println!(
                     "-> prefill {len} tokens batch {batch} \t\t min={min:.1} mean={mean:.1} max={max:.1}"
@@ -47,6 +50,50 @@ pub async fn benchmark_whisper(model_files: &WhisperModelFiles) -> Result<()> {
                 .await?;
             }
         }
+
+        for batch in [1, 5, 10, 20] {
+            let (min, mean, max) = benchmark_with_setup(10, || {
+                let mut inputs = (0..batch)
+                    .map(|_| (chunk.clone(), backend.register_sequence(&vec![0i64; 100])))
+                    .collect_vec();
+
+                backend.forward(&inputs).unwrap();
+                let start = Instant::now();
+                for _ in 0..10 {
+                    for (_, seq) in inputs.iter_mut() {
+                        *seq = backend.append_token_to_sequence(&seq, 0).unwrap();
+                    }
+                    backend.forward(&inputs).unwrap();
+                }
+                start.elapsed().as_secs_f32()
+            });
+            println!(
+                "-> decode 10 tokens batch {batch} (context=100) \t\t min={min:.1} mean={mean:.1} max={max:.1}"
+            );
+            report_benchmark_result(
+                &name,
+                &format!("decode 10 tokens batch {batch} (context=100)"),
+                mean,
+            )
+            .await?;
+        }
+    }
+
+    for (name, backend) in encoder::get_backends(&model_files.weights.assume_downloaded()) {
+        let mut backend = match backend() {
+            Ok(backend) => backend,
+            Err(e) => {
+                event!(Level::WARN, "could not construct backend {name}: {e:?}");
+                continue;
+            }
+        };
+        println!("benchmarking encoder {}...", name);
+        let (min, mean, max) = benchmark(10, || {
+            let dummy_data = Array2::zeros((128, 3000));
+            backend.encode(dummy_data).unwrap();
+        });
+        println!("-> encode() min={min} mean={mean} max={max}");
+        report_benchmark_result(&name, "encode", mean).await?;
     }
 
     Ok(())
@@ -120,14 +167,14 @@ fn benchmark(n: usize, mut work: impl FnMut()) -> (f32, f32, f32) {
 }
 
 fn benchmark_with_setup(n: usize, mut work: impl FnMut() -> f32) -> (f32, f32, f32) {
-    let times: Vec<f32> = (0..n)
+    let mut times: Vec<f32> = (0..n)
         .map(|_| {
             let time = work();
             event!(Level::INFO, "run took {:.02}ms", time * 1000.);
             time
         })
         .collect();
-    //times.remove(0); // first run is warmup
+    times.remove(0); // first run is warmup
     let min = *times.iter().min_by(|a, b| a.total_cmp(b)).unwrap();
     let mean = times.iter().sum::<f32>() / times.len() as f32;
     let max = *times.iter().max_by(|a, b| a.total_cmp(b)).unwrap();

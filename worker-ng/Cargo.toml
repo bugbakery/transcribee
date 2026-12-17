@@ -77,6 +77,6 @@ npyz = "0.9.1"
 default = ["backend-onnxruntime"]
 backend-onnxruntime = ["ort", "half"]
 backend-burn = ["burn-tensor"]
-backend-mlx = ["mlx-rs"]
+backend-mlx = ["mlx-rs", "half"]
 slow-tests = []
 debug-logging = ["tracing-perfetto", "venator"]
