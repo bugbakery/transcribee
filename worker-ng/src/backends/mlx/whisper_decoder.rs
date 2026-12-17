@@ -3,7 +3,26 @@ use crate::{
     whisper::decoder::WhisperDecoderBackend,
 };
 use anyhow::{Context, Result};
-use mlx_rs::{Array, DeviceType, Dtype::Float16};
+use half::f16;
+use itertools::Itertools;
+use mlx_rs::{
+    Array, ArrayElement, DeviceType,
+    Dtype::Float16,
+    ops::{
+        concatenate,
+        indexing::{IndexMutOp, IndexOp, gather_single},
+        stack,
+    },
+};
+use ndarray::{Array4, ArrayD, s};
+use std::sync::Mutex;
+
+const ALIGNMENT_HEADS_WHISPER_LARGE_V3_TURBO: &[&[(usize, usize)]] = &[
+    &[],
+    &[],
+    &[(0, 4), (1, 11)],
+    &[(2, 3), (3, 6), (4, 11), (5, 14)],
+];
 
 pub struct WhisperDecoderMlx {
     model: WeightlessMLXModel,
@@ -19,34 +38,14 @@ impl WhisperDecoderMlx {
 
         Ok(Self { model, device })
     }
-    fn forward_cross_kv(
-        &mut self,
-        name: &str,
-        encoded: Array, // [1280, 1500]
-    ) -> Vec<Kv> {
-        (0..4)
-            .map(|i| {
-                let key = self
-                    .model
-                    .linear(&format!("{name}.layers.{i}.key"), encoded.clone());
-                let value = self
-                    .model
-                    .linear(&format!("{name}.layers.{i}.value"), encoded.clone());
-                Kv { key, value }
-            })
-            .collect()
-    }
 }
 
-struct Kv {
-    key: Array,
-    value: Array,
-}
 struct AudioChunkHandle {
-    cross_kv: Vec<Kv>,
+    cross_kv: KvCache,
 }
 struct SequenceHandle {
-    kv_cache: Array,
+    tokens: Vec<i64>,
+    kv_cache: Mutex<KvCache>,
 }
 
 impl WhisperDecoderBackend for WhisperDecoderMlx {
@@ -66,15 +65,49 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
                 DeviceType::Cpu => chunk,
             };
 
-            let handle = self.forward_cross_kv("model.decoder", chunk);
-            to_return.push(crate::whisper::decoder::AudioChunkHandle::downcast(handle));
+            let name = "model.decoder";
+            let heads: Vec<Kv> = (0..4)
+                .map(|i| {
+                    let key = self.model.linear(
+                        &format!("{name}.layers.{i}.encoder_attn.k_proj"),
+                        chunk.clone(),
+                    );
+                    let value = self.model.linear(
+                        &format!("{name}.layers.{i}.encoder_attn.v_proj"),
+                        chunk.clone(),
+                    );
+                    Kv {
+                        key,
+                        value,
+                        num_cached_tokens: 1500,
+                    }
+                })
+                .collect();
+
+            to_return.push(crate::whisper::decoder::AudioChunkHandle::downcast(
+                AudioChunkHandle {
+                    cross_kv: KvCache { heads },
+                },
+            ));
         }
 
         Ok(to_return)
     }
 
     fn register_sequence(&mut self, tokens: &[i64]) -> crate::whisper::decoder::SequenceHandle {
-        todo!()
+        let handle = SequenceHandle {
+            tokens: tokens.to_vec(),
+            kv_cache: Mutex::new(KvCache {
+                heads: (0..4)
+                    .map(|_| Kv {
+                        key: Array::zeros::<f16>(&[448, 1280]).unwrap(),
+                        value: Array::zeros::<f16>(&[448, 1280]).unwrap(),
+                        num_cached_tokens: 0,
+                    })
+                    .collect_vec(),
+            }),
+        };
+        crate::whisper::decoder::SequenceHandle::downcast(handle)
     }
 
     fn append_token_to_sequence(
@@ -82,7 +115,12 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
         seq: &crate::whisper::decoder::SequenceHandle,
         token: i64,
     ) -> Result<crate::whisper::decoder::SequenceHandle> {
-        todo!()
+        let handle: &SequenceHandle = seq.upcast();
+        let mut tokens = handle.tokens.clone();
+        tokens.push(token);
+        let kv_cache = Mutex::new(handle.kv_cache.lock().unwrap().clone());
+        let handle = SequenceHandle { tokens, kv_cache };
+        Ok(crate::whisper::decoder::SequenceHandle::downcast(handle))
     }
 
     fn forward(
@@ -95,6 +133,293 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
         crate::whisper::decoder::TokenLogits,
         crate::whisper::decoder::AlignmentData,
     )> {
-        todo!()
+        let mut inputs = inputs
+            .iter()
+            .map(|(audio, sequence)| {
+                let sequence = sequence.upcast::<SequenceHandle>();
+                let kv_cache = sequence.kv_cache.lock().unwrap();
+                let new_tokens = sequence.tokens.len() - kv_cache.heads[0].num_cached_tokens;
+                (
+                    audio.upcast::<AudioChunkHandle>(),
+                    kv_cache,
+                    &sequence.tokens,
+                    new_tokens,
+                )
+            })
+            .collect_vec();
+
+        let b = inputs.len() as i32;
+        let max_new_seq_len = inputs
+            .iter()
+            .map(|(_, _, _, new_tokens)| *new_tokens)
+            .max()
+            .unwrap() as i32;
+
+        let max_seq_len = inputs
+            .iter()
+            .map(|(_, kv_cache, tokens, _)| tokens.len())
+            .max()
+            .unwrap() as i32;
+
+        let name = "model.decoder";
+        let input_ids = Array::from_iter(
+            inputs.iter().flat_map(|(_, kv_cache, seq, _)| {
+                let unpadded = seq
+                    .iter()
+                    .skip(kv_cache.heads[0].num_cached_tokens)
+                    .map(|t| *t as i32);
+                let unpadded_len = unpadded.len();
+                unpadded.chain(vec![0; max_new_seq_len as usize - unpadded_len].into_iter())
+            }),
+            &[b, max_new_seq_len],
+        );
+        let token_embedding = self
+            .model
+            .initializer(&format!("{name}.embed_tokens.weight")); // [token_cnt, 1280]
+        let hidden_size = token_embedding.shape()[1];
+        let x = gather_single(token_embedding.clone(), input_ids, 0, &[1, hidden_size])
+            .unwrap() // [b, max_new_seq_len, 1, 1280]
+            .squeeze_axes(&[2])
+            .unwrap(); // [b, max_new_seq_len, 1280]
+
+        let previous_seq_lens = Array::from_iter(
+            inputs
+                .iter()
+                .map(|(_, kv_cache, _, _)| kv_cache.heads[0].num_cached_tokens as i32),
+            &[inputs.len() as i32],
+        ); // [b]
+        let positional_embedding = self
+            .model
+            .initializer(&format!("{name}.embed_positions.weight")); // [448, 1280]
+
+        let positional_embedding = gather_single(
+            positional_embedding,
+            previous_seq_lens,
+            0,
+            &[max_new_seq_len, hidden_size],
+        )
+        .unwrap(); // [b, max_seq_len, 1280]
+
+        let x = x + positional_embedding; // [b, max_seq_len, 1280]
+
+        let mut alignment_weights =
+            Array4::<f32>::zeros([b as usize, 6, max_new_seq_len as usize, 1500]);
+        let mut x = x;
+
+        let n_head = 20;
+        for block in 0..4 {
+            // this is a residual attention block
+            let name = format!("{name}.layers.{block}");
+
+            let ln = self
+                .model
+                .layer_norm(&format!("{name}.self_attn_layer_norm"), x.clone());
+            // self attention
+            let q = self
+                .model
+                .linear(&format!("{name}.self_attn.q_proj"), ln.clone());
+
+            let k_new = self
+                .model
+                .linear(&format!("{name}.self_attn.k_proj"), ln.clone()); // [b, seq_len, 1280]
+            let v_new = self
+                .model
+                .linear(&format!("{name}.self_attn.v_proj"), ln.clone()); // [b, seq_len, 1280]
+
+            // update the kv cache
+            for (ib, (_, kv_cache, _, num_new_tokens)) in inputs.iter_mut().enumerate() {
+                let head = &mut kv_cache.heads[block];
+                head.key.index_mut(
+                    head.num_cached_tokens as i32
+                        ..head.num_cached_tokens as i32 + *num_new_tokens as i32,
+                    k_new.index((ib as i32, 0..*num_new_tokens as i32)),
+                );
+                head.value.index_mut(
+                    head.num_cached_tokens as i32
+                        ..head.num_cached_tokens as i32 + *num_new_tokens as i32,
+                    v_new.index((ib as i32, 0..*num_new_tokens as i32)),
+                );
+                head.num_cached_tokens += *num_new_tokens;
+            }
+            let k = stack(
+                &inputs
+                    .iter()
+                    .map(|(_, kv_cache, _, _)| {
+                        kv_cache.heads[block].key.clone().index(..max_seq_len)
+                    })
+                    .collect_vec(),
+                0,
+            )
+            .unwrap();
+
+            let v = stack(
+                &inputs
+                    .iter()
+                    .map(|(_, kv_cache, _, _)| {
+                        kv_cache.heads[block].value.clone().index(..max_seq_len)
+                    })
+                    .collect_vec(),
+                0,
+            )
+            .unwrap();
+
+            let mask = Array::from_iter(
+                inputs.iter().flat_map(|(_, _, seq, new_len)| {
+                    (0..20).flat_map(move |_head| {
+                        (0..max_new_seq_len as usize).flat_map(move |x| {
+                            (0..max_seq_len as usize).map(move |y| x + seq.len() - new_len >= y)
+                        })
+                    })
+                }),
+                &[b, 20, max_new_seq_len, max_seq_len],
+            );
+
+            let (attn_output, _, _) = WeightlessMLXModel::sdpa_with_reshape(q, k, v, &mask, n_head);
+            let attn_output = self
+                .model
+                .linear(&format!("{name}.self_attn.out_proj"), attn_output);
+            x = x + attn_output;
+
+            let ln = self
+                .model
+                .layer_norm(&format!("{name}.encoder_attn_layer_norm"), x.clone());
+            // cross attention
+            let q = self
+                .model
+                .linear(&format!("{name}.encoder_attn.q_proj"), ln.clone());
+
+            let k = concatenate(
+                &inputs
+                    .iter()
+                    .map(|(audio, _, _, _)| audio.cross_kv.heads[block].key.clone())
+                    .collect_vec(),
+                0,
+            )
+            .unwrap();
+
+            let v = concatenate(
+                &inputs
+                    .iter()
+                    .map(|(audio, _, _, _)| audio.cross_kv.heads[block].value.clone())
+                    .collect_vec(),
+                0,
+            )
+            .unwrap();
+
+            let (attn_output, q, k) = WeightlessMLXModel::sdpa_with_reshape(q, k, v, None, n_head);
+            let attn_output = self
+                .model
+                .linear(&format!("{name}.encoder_attn.out_proj"), attn_output);
+            x = x + attn_output;
+
+            // collect alignment heads
+            for (i, head) in ALIGNMENT_HEADS_WHISPER_LARGE_V3_TURBO[block] {
+                let head_dim = q.shape()[3];
+                let scale = 1.0 / (head_dim as f32).sqrt();
+
+                let w = (q.index((.., *head as i32)) * scale)
+                    .matmul(
+                        k.index((.., *head as i32))
+                            .transpose_axes(&[0, 2, 1])
+                            .unwrap(),
+                    )
+                    .unwrap();
+                let w = mlx_array_to_ndarray(w);
+                alignment_weights.slice_mut(s![.., *i, .., ..]).assign(&w);
+            }
+
+            let mlp = self
+                .model
+                .layer_norm(&format!("{name}.final_layer_norm"), x.clone());
+            let mlp = self.model.linear(&format!("{name}.fc1"), mlp);
+            let mlp = WeightlessMLXModel::gelu(mlp);
+            let mlp = self.model.linear(&format!("{name}.fc2"), mlp);
+
+            x = x + mlp;
+        }
+
+        let x = self.model.layer_norm(&format!("{name}.layer_norm"), x); // [b, max_seq_len, 1280]
+
+        // extract the token probs only for the last token
+        let indices = Array::from_iter(
+            inputs
+                .iter()
+                .enumerate()
+                .flat_map(|(ib, (_, _, _, num_new_tokens))| {
+                    (0..hidden_size).map(move |ih| {
+                        ib as i32 * max_new_seq_len * hidden_size
+                            + (*num_new_tokens as i32 - 1) * hidden_size
+                            + ih
+                    })
+                }),
+            &[b, hidden_size],
+        );
+        let x = x.take(indices).unwrap(); // [b, hidden_size]
+
+        let x = x.matmul(token_embedding.t()).unwrap();
+
+        let token_logits = mlx_array_to_ndarray(x);
+
+        Ok((
+            token_logits.into_dimensionality().unwrap(),
+            alignment_weights,
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct Kv {
+    key: Array,
+    value: Array,
+    num_cached_tokens: usize,
+}
+
+#[derive(Clone)]
+struct KvCache {
+    heads: Vec<Kv>,
+}
+
+fn mlx_array_to_ndarray<T: ArrayElement + Clone>(x: Array) -> ArrayD<T> {
+    let shape = x.shape();
+    let data = x.contiguous().unwrap().to_vec_cast::<T>().unwrap();
+    ArrayD::from_shape_vec(shape.iter().map(|x| *x as usize).collect_vec(), data).unwrap()
+}
+
+#[cfg(test)]
+pub mod test {
+    use crate::backends::mlx::whisper_decoder::mlx_array_to_ndarray;
+    use mlx_rs::{array, ops::indexing::gather_single};
+
+    #[test]
+    fn test_understanding_of_gather_single() {
+        let test_arr = array!([[1, 2, 3], [4, 5, 6], [7, 8, 9]]);
+
+        let idx = array!([[1, 2], [2, 0]]);
+        let result = gather_single(test_arr, idx, 0, &[1, 2])
+            .unwrap()
+            .squeeze_axes(&[2])
+            .unwrap();
+        assert_eq!(
+            mlx_array_to_ndarray::<i32>(result),
+            ndarray::array![[[4, 5], [7, 8]], [[7, 8], [1, 2]]].into_dyn()
+        )
+    }
+
+    #[test]
+    fn test_understanding_of_take() {
+        let test_arr = array!([
+            [[1, 2, 3, 3], [4, 5, 6, 6], [7, 8, 9, 9]],
+            [[2, 3, 4, 4], [5, 6, 7, 7], [8, 9, 0, 0]]
+        ]);
+
+        dbg!(test_arr.shape());
+
+        let idx = array!([[4, 5, 6, 7], [20, 21, 22, 23]]);
+        let result = test_arr.take(idx).unwrap();
+        dbg!(result.shape());
+        assert_eq!(
+            mlx_array_to_ndarray::<i32>(result),
+            ndarray::array![[4, 5, 6, 6], [8, 9, 0, 0]].into_dyn()
+        )
     }
 }

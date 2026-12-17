@@ -27,7 +27,13 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
         }};
     }
 
-    let mut backends: Vec<(String, WhisperDecoderBackendFactory)> = vec![];
+    let mut backends: Vec<(String, WhisperDecoderBackendFactory)> = vec![
+        #[cfg(feature = "backend-mlx")]
+        b!("MLX GPU", |model_path| crate::backends::mlx::whisper_decoder::WhisperDecoderMlx::new(mlx_rs::DeviceType::Gpu, model_path)),
+
+        #[cfg(feature = "backend-mlx")]
+        b!("MLX CPU", |model_path| crate::backends::mlx::whisper_decoder::WhisperDecoderMlx::new(mlx_rs::DeviceType::Cpu, model_path)),
+    ];
 
     #[cfg(feature = "backend-onnxruntime")]
     for device in ORT_RUNTIME.devices() {

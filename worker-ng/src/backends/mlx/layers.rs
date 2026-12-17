@@ -1,4 +1,5 @@
-use mlx_rs::{Array, fast, nn, ops};
+use anyhow::Context;
+use mlx_rs::{Array, fast::{self, ScaledDotProductAttentionMask}, nn, ops, utils::IntoOption};
 use std::collections::HashMap;
 
 use crate::safetensors_reader::SafetensorsFile;
@@ -32,7 +33,7 @@ impl WeightlessMLXModel {
     }
 
     pub fn initializer(&mut self, key: &str) -> Array {
-        self.maybe_initializer(key, None).unwrap()
+        self.maybe_initializer(key, None).context(format!("no weight named {key}")).unwrap()
     }
 
     // we wrap gelu because the default mlx gelu always converts to f32 which makes everything go slow
@@ -61,11 +62,7 @@ impl WeightlessMLXModel {
             + self.initializer(&format!("{name}.bias"))
     }
 
-    pub fn multi_head_attention(&mut self, name: &str, x: Array, n_head: usize) -> Array {
-        let q = self.linear(&format!("{name}.q_proj"), x.clone());
-        let k = self.linear(&format!("{name}.k_proj"), x.clone());
-        let v = self.linear(&format!("{name}.v_proj"), x);
-
+    pub fn sdpa_with_reshape<'a>(q: Array, k: Array, v: Array, mask: impl IntoOption<ScaledDotProductAttentionMask<'a>>, n_head: usize) -> (Array, Array, Array) {
         let q = q
             .reshape(&[q.shape()[0], q.shape()[1], n_head as i32, -1])
             .unwrap()
@@ -85,18 +82,27 @@ impl WeightlessMLXModel {
         let x = if true {
             let head_dim = q.shape()[3];
             let scale = 1.0 / (head_dim as f32).sqrt();
-            fast::scaled_dot_product_attention(q, k, v, scale, None, None).unwrap()
+            fast::scaled_dot_product_attention(q.clone(), k.clone(), v, scale, mask, None).unwrap()
         } else {
-            self.diy_attn(q, k, v)
+            Self::diy_attn(q.clone(), k.clone(), v)
         };
 
         let x = x.transpose_axes(&[0, 2, 1, 3]).unwrap();
         let x = x.reshape(&[x.shape()[0], x.shape()[1], -1]).unwrap();
+        (x, q, k)
+    }
+
+    pub fn multi_head_attention(&mut self, name: &str, x: Array, n_head: usize) -> Array {
+        let q = self.linear(&format!("{name}.q_proj"), x.clone());
+        let k = self.linear(&format!("{name}.k_proj"), x.clone());
+        let v = self.linear(&format!("{name}.v_proj"), x);
+
+        let (x, _, _) = Self::sdpa_with_reshape(q, k, v, None, n_head);
 
         self.linear(&format!("{name}.out_proj"), x)
     }
 
-    pub fn diy_attn(&mut self, q: Array, k: Array, v: Array) -> Array {
+    pub fn diy_attn(q: Array, k: Array, v: Array) -> Array {
         let k = k.transpose_axes(&[0, 1, 3, 2]).unwrap();
         let head_dim = q.shape()[3];
         let scale = 1.0 / (head_dim as f32).sqrt();
@@ -129,7 +135,7 @@ impl WeightlessMLXModel {
     pub fn linear(&mut self, name: &str, x: Array) -> Array {
         let weight = self
             .maybe_initializer(&format!("{name}.weight"), Some(&[1, 0]))
-            .unwrap();
+            .context(format!("no weight named {name}")).unwrap();
         let bias = self.maybe_initializer(&format!("{name}.bias"), None);
         let x = x.matmul(weight).unwrap();
         if let Some(bias) = bias { x + bias } else { x }
