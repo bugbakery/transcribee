@@ -7,10 +7,7 @@ use anyhow::{Context, Result};
 use half::f16;
 use itertools::Itertools;
 use mlx_rs::{
-    Array, ArrayElement, DeviceType,
-    Dtype::Float16,
-    fast,
-    ops::{
+    Array, ArrayElement, DeviceType, Dtype::Float16, fast, memory::set_cache_limit, ops::{
         indexing::{IndexMutOp, IndexOp, gather_single},
         stack,
     },
@@ -31,6 +28,7 @@ pub struct WhisperDecoderMlx {
 }
 impl WhisperDecoderMlx {
     pub fn new(device: DeviceType, safetensors_path: &str) -> Result<Self> {
+        set_cache_limit(1000 * 1000 * 1000).unwrap();  // avoid consuming all system memory
         mlx_rs::Array::from_slice(&[1.0], &[1])
             .as_dtype(Float16)
             .context("mlx is not working :(")?;
