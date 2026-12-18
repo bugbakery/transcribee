@@ -241,13 +241,8 @@ impl SequenceData {
         self.all_token_data().count()
     }
 
-    /// Attention, this has to be normalized with len() + 1, because it also includes the penalty
-    fn logprob_sum(&self) -> f32 {
+    pub fn logprob_sum(&self) -> f32 {
         self.end_penalty + self.all_token_data().map(|d| d.logprob).sum::<f32>()
-    }
-
-    pub fn logprob_sum_normalized_with_token_appended(&self, token_logprob: f32) -> f32 {
-        (self.logprob_sum() + token_logprob) / (self.len() + 1) as f32
     }
 
     pub fn logprob_sum_normalized(&self) -> f32 {
