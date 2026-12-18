@@ -8,8 +8,8 @@ use itertools::Itertools;
 use mlx_rs::{
     Array, ArrayElement, DeviceType,
     Dtype::Float16,
+    fast,
     ops::{
-        concatenate,
         indexing::{IndexMutOp, IndexOp, gather_single},
         stack,
     },
@@ -68,14 +68,26 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             let name = "model.decoder";
             let heads: Vec<Kv> = (0..4)
                 .map(|i| {
-                    let key = self.model.linear(
-                        &format!("{name}.layers.{i}.encoder_attn.k_proj"),
-                        chunk.clone(),
-                    );
-                    let value = self.model.linear(
-                        &format!("{name}.layers.{i}.encoder_attn.v_proj"),
-                        chunk.clone(),
-                    );
+                    let key = self
+                        .model
+                        .linear(
+                            &format!("{name}.layers.{i}.encoder_attn.k_proj"),
+                            chunk.clone(),
+                        )
+                        .reshape(&[1500, 20 as i32, -1])
+                        .unwrap()
+                        .transpose_axes(&[1, 0, 2])
+                        .unwrap();
+                    let value = self
+                        .model
+                        .linear(
+                            &format!("{name}.layers.{i}.encoder_attn.v_proj"),
+                            chunk.clone(),
+                        )
+                        .reshape(&[1500, 20 as i32, -1])
+                        .unwrap()
+                        .transpose_axes(&[1, 0, 2])
+                        .unwrap();
                     Kv {
                         key,
                         value,
@@ -100,8 +112,8 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             kv_cache: Mutex::new(KvCache {
                 heads: (0..4)
                     .map(|_| Kv {
-                        key: Array::zeros::<f16>(&[448, 1280]).unwrap(),
-                        value: Array::zeros::<f16>(&[448, 1280]).unwrap(),
+                        key: Array::zeros::<f16>(&[20, 448, 64]).unwrap(),
+                        value: Array::zeros::<f16>(&[20, 448, 64]).unwrap(),
                         num_cached_tokens: 0,
                     })
                     .collect_vec(),
@@ -157,7 +169,7 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
 
         let max_seq_len = inputs
             .iter()
-            .map(|(_, kv_cache, tokens, _)| tokens.len())
+            .map(|(_, _, tokens, _)| tokens.len())
             .max()
             .unwrap() as i32;
 
@@ -217,27 +229,45 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             // self attention
             let q = self
                 .model
-                .linear(&format!("{name}.self_attn.q_proj"), ln.clone());
+                .linear(&format!("{name}.self_attn.q_proj"), ln.clone())
+                .reshape(&[b, max_new_seq_len, n_head as i32, -1])
+                .unwrap()
+                .transpose_axes(&[0, 2, 1, 3])
+                .unwrap();
 
             let k_new = self
                 .model
-                .linear(&format!("{name}.self_attn.k_proj"), ln.clone()); // [b, seq_len, 1280]
+                .linear(&format!("{name}.self_attn.k_proj"), ln.clone()) // [b, seq_len, 1280]
+                .reshape(&[b, max_new_seq_len, n_head as i32, -1])
+                .unwrap()
+                .transpose_axes(&[0, 2, 1, 3])
+                .unwrap(); // [b, 20, seq_len, 64]
             let v_new = self
                 .model
-                .linear(&format!("{name}.self_attn.v_proj"), ln.clone()); // [b, seq_len, 1280]
+                .linear(&format!("{name}.self_attn.v_proj"), ln.clone()) // [b, seq_len, 1280]
+                .reshape(&[b, max_new_seq_len, n_head as i32, -1])
+                .unwrap()
+                .transpose_axes(&[0, 2, 1, 3])
+                .unwrap();
 
             // update the kv cache
             for (ib, (_, kv_cache, _, num_new_tokens)) in inputs.iter_mut().enumerate() {
                 let head = &mut kv_cache.heads[block];
                 head.key.index_mut(
-                    head.num_cached_tokens as i32
-                        ..head.num_cached_tokens as i32 + *num_new_tokens as i32,
-                    k_new.index((ib as i32, 0..*num_new_tokens as i32)),
+                    (
+                        ..,
+                        head.num_cached_tokens as i32
+                            ..head.num_cached_tokens as i32 + *num_new_tokens as i32,
+                    ),
+                    k_new.index((ib as i32, .., 0..*num_new_tokens as i32)),
                 );
                 head.value.index_mut(
-                    head.num_cached_tokens as i32
-                        ..head.num_cached_tokens as i32 + *num_new_tokens as i32,
-                    v_new.index((ib as i32, 0..*num_new_tokens as i32)),
+                    (
+                        ..,
+                        head.num_cached_tokens as i32
+                            ..head.num_cached_tokens as i32 + *num_new_tokens as i32,
+                    ),
+                    v_new.index((ib as i32, .., 0..*num_new_tokens as i32)),
                 );
                 head.num_cached_tokens += *num_new_tokens;
             }
@@ -245,7 +275,7 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
                 &inputs
                     .iter()
                     .map(|(_, kv_cache, _, _)| {
-                        kv_cache.heads[block].key.clone().index(..max_seq_len)
+                        kv_cache.heads[block].key.clone().index((.., ..max_seq_len))
                     })
                     .collect_vec(),
                 0,
@@ -256,7 +286,10 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
                 &inputs
                     .iter()
                     .map(|(_, kv_cache, _, _)| {
-                        kv_cache.heads[block].value.clone().index(..max_seq_len)
+                        kv_cache.heads[block]
+                            .value
+                            .clone()
+                            .index((.., ..max_seq_len))
                     })
                     .collect_vec(),
                 0,
@@ -274,7 +307,16 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
                 &[b, 20, max_new_seq_len, max_seq_len],
             );
 
-            let (attn_output, _, _) = WeightlessMLXModel::sdpa_with_reshape(q, k, v, &mask, n_head);
+            let head_dim = q.shape()[3];
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let attn_output =
+                fast::scaled_dot_product_attention(q.clone(), k.clone(), v, scale, &mask, None)
+                    .unwrap()
+                    .transpose_axes(&[0, 2, 1, 3])
+                    .unwrap()
+                    .reshape(&[x.shape()[0], x.shape()[1], -1])
+                    .unwrap();
+
             let attn_output = self
                 .model
                 .linear(&format!("{name}.self_attn.out_proj"), attn_output);
@@ -286,9 +328,13 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             // cross attention
             let q = self
                 .model
-                .linear(&format!("{name}.encoder_attn.q_proj"), ln.clone());
+                .linear(&format!("{name}.encoder_attn.q_proj"), ln.clone())
+                .reshape(&[b, max_new_seq_len, n_head as i32, -1])
+                .unwrap()
+                .transpose_axes(&[0, 2, 1, 3])
+                .unwrap();
 
-            let k = concatenate(
+            let k = stack(
                 &inputs
                     .iter()
                     .map(|(audio, _, _, _)| audio.cross_kv.heads[block].key.clone())
@@ -297,7 +343,7 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             )
             .unwrap();
 
-            let v = concatenate(
+            let v = stack(
                 &inputs
                     .iter()
                     .map(|(audio, _, _, _)| audio.cross_kv.heads[block].value.clone())
@@ -306,7 +352,15 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             )
             .unwrap();
 
-            let (attn_output, q, k) = WeightlessMLXModel::sdpa_with_reshape(q, k, v, None, n_head);
+            let head_dim = q.shape()[3];
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let attn_output =
+                fast::scaled_dot_product_attention(q.clone(), k.clone(), v, scale, None, None)
+                    .unwrap()
+                    .transpose_axes(&[0, 2, 1, 3])
+                    .unwrap()
+                    .reshape(&[b, max_new_seq_len, -1])
+                    .unwrap();
             let attn_output = self
                 .model
                 .linear(&format!("{name}.encoder_attn.out_proj"), attn_output);
@@ -314,9 +368,6 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
 
             // collect alignment heads
             for (i, head) in ALIGNMENT_HEADS_WHISPER_LARGE_V3_TURBO[block] {
-                let head_dim = q.shape()[3];
-                let scale = 1.0 / (head_dim as f32).sqrt();
-
                 let w = (q.index((.., *head as i32)) * scale)
                     .matmul(
                         k.index((.., *head as i32))
