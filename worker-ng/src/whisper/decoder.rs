@@ -27,6 +27,7 @@ pub fn get_backends(model_path: &str) -> Vec<(String, WhisperDecoderBackendFacto
         }};
     }
 
+    #[allow(unused_mut)]
     let mut backends: Vec<(String, WhisperDecoderBackendFactory)> = vec![
         #[cfg(feature = "backend-mlx")]
         b!("MLX GPU", |model_path| crate::backends::mlx::whisper_decoder::WhisperDecoderMlx::new(mlx_rs::DeviceType::Gpu, model_path)),
