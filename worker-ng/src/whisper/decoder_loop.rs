@@ -762,8 +762,13 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 && last_atom.timing.is_some()
             {
                 last_atom.append_atom(atom);
-            } else {
+            } else if self.atoms_left_from_last_bar.last().is_some() {
                 self.atoms_left_from_last_bar.push(atom.clone());
+            } else {
+                // we are the first atom and strip the whitespace in the front
+                let mut atom = atom.clone();
+                atom.text = atom.text.trim_start().to_string();
+                self.atoms_left_from_last_bar.push(atom);
             }
         }
 
