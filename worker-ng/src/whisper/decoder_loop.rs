@@ -1358,7 +1358,17 @@ impl<'w> WhisperTranscriptionSession<'w> {
                     } else {
                         // we could prune all
 
-                        if next_sequence_data.no_timing_progress_in_decoded_since()
+                        if next_sequence_data.len() >= WhisperModel::MAX_DECODER_TOKENS {
+                            // we prune the beam because we reached the max sequence length
+                            event!(
+                                Level::TRACE,
+                                chunk_idx = chunk.chunk_idx,
+                                "{} (score: {}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> prune (reached max sequence length)",
+                                self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
+                                score,
+                            );
+                            self.timing_helper.pruned += 1;
+                        } else if next_sequence_data.no_timing_progress_in_decoded_since()
                             > self.whisper.max_tokens_without_timing_progress
                         {
                             // we prune the beam because of no timing progress
@@ -1371,8 +1381,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                                 self.whisper.max_tokens_without_timing_progress
                             );
                             self.timing_helper.pruned += 1;
-                        }
-                        if token_prob > self.whisper.beamsearch_early_prune_min_token_conf
+                        } else if token_prob > self.whisper.beamsearch_early_prune_min_token_conf
                             || next_sequence_data.logprob_sum_normalized() > best_finished_score
                         {
                             next_beam.push((next_seq, next_sequence_data));
