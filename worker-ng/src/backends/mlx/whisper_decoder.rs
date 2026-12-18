@@ -7,10 +7,11 @@ use anyhow::{Context, Result};
 use half::f16;
 use itertools::Itertools;
 use mlx_rs::{
-    Array, ArrayElement, DeviceType, Dtype::Float16, fast, memory::set_cache_limit, ops::{
-        indexing::{IndexMutOp, IndexOp, gather_single},
-        stack,
-    },
+    Array, ArrayElement, DeviceType,
+    Dtype::Float16,
+    fast::{self, ScaledDotProductAttentionMask::Causal},
+    memory::set_cache_limit,
+    ops::indexing::{IndexMutOp, IndexOp, gather_single},
 };
 use ndarray::ArrayD;
 use std::sync::Mutex;
@@ -28,7 +29,7 @@ pub struct WhisperDecoderMlx {
 }
 impl WhisperDecoderMlx {
     pub fn new(device: DeviceType, safetensors_path: &str) -> Result<Self> {
-        set_cache_limit(1000 * 1000 * 1000).unwrap();  // avoid consuming all system memory
+        set_cache_limit(100 * 1000 * 1000).unwrap(); // avoid consuming all system memory
         mlx_rs::Array::from_slice(&[1.0], &[1])
             .as_dtype(Float16)
             .context("mlx is not working :(")?;
@@ -72,7 +73,7 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             };
 
             let name = "model.decoder";
-            let heads: Vec<Kv> = (0..4)
+            let blocks: Vec<Kv> = (0..4)
                 .map(|i| {
                     let key = self
                         .model
@@ -105,7 +106,7 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             to_return.push(crate::whisper::decoder::AudioChunkHandle::downcast(
                 AudioChunkHandle {
                     id: Handle::new(),
-                    cross_kv: KvCache { heads },
+                    cross_kv: KvCache { blocks },
                 },
             ));
         }
@@ -117,10 +118,10 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
         let handle = SequenceHandle {
             tokens: tokens.to_vec(),
             kv_cache: Mutex::new(KvCache {
-                heads: (0..4)
+                blocks: (0..4)
                     .map(|_| Kv {
-                        key: Array::zeros::<f16>(&[20, 448, 64]).unwrap(),
-                        value: Array::zeros::<f16>(&[20, 448, 64]).unwrap(),
+                        key: Array::zeros::<f16>(&[1, 20, 448, 64]).unwrap(),
+                        value: Array::zeros::<f16>(&[1, 20, 448, 64]).unwrap(),
                         num_cached_tokens: 0,
                     })
                     .collect_vec(),
@@ -157,7 +158,7 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             .map(|(audio, sequence)| {
                 let sequence = sequence.upcast::<SequenceHandle>();
                 let kv_cache = sequence.kv_cache.lock().unwrap();
-                let new_tokens = sequence.tokens.len() - kv_cache.heads[0].num_cached_tokens;
+                let new_tokens = sequence.tokens.len() - kv_cache.blocks[0].num_cached_tokens;
                 (
                     audio.upcast::<AudioChunkHandle>(),
                     kv_cache,
@@ -174,18 +175,12 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             .max()
             .unwrap() as i32;
 
-        let max_seq_len = inputs
-            .iter()
-            .map(|(_, _, tokens, _)| tokens.len())
-            .max()
-            .unwrap() as i32;
-
         let name = "model.decoder";
         let input_ids = Array::from_iter(
             inputs.iter().flat_map(|(_, kv_cache, seq, _)| {
                 let unpadded = seq
                     .iter()
-                    .skip(kv_cache.heads[0].num_cached_tokens)
+                    .skip(kv_cache.blocks[0].num_cached_tokens)
                     .map(|t| *t as i32);
                 let unpadded_len = unpadded.len();
                 unpadded.chain(vec![0; max_new_seq_len as usize - unpadded_len].into_iter())
@@ -204,7 +199,7 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
         let previous_seq_lens = Array::from_iter(
             inputs
                 .iter()
-                .map(|(_, kv_cache, _, _)| kv_cache.heads[0].num_cached_tokens as i32),
+                .map(|(_, kv_cache, _, _)| kv_cache.blocks[0].num_cached_tokens as i32),
             &[inputs.len() as i32],
         ); // [b]
         let positional_embedding = self
@@ -255,73 +250,48 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
                 .transpose_axes(&[0, 2, 1, 3])
                 .unwrap();
 
-            // update the kv cache
-            for (ib, (_, kv_cache, _, num_new_tokens)) in inputs.iter_mut().enumerate() {
-                let head = &mut kv_cache.heads[block];
-                head.key.index_mut(
+            let mut attn_output = Array::zeros::<f16>(&[b, max_new_seq_len, 1280]).unwrap();
+            for (ib, (_, kv_cache, seq, num_new_tokens)) in inputs.iter_mut().enumerate() {
+                let ib = ib as i32;
+                let num_new_tokens = *num_new_tokens as i32;
+                let seq_len = seq.len() as i32;
+                let block = &mut kv_cache.blocks[block];
+                let num_cached_tokens = block.num_cached_tokens as i32;
+
+                // update the kv cache
+                block.key.index_mut(
                     (
                         ..,
-                        head.num_cached_tokens as i32
-                            ..head.num_cached_tokens as i32 + *num_new_tokens as i32,
+                        ..,
+                        num_cached_tokens..num_cached_tokens + num_new_tokens,
                     ),
-                    k_new.index((ib as i32, .., 0..*num_new_tokens as i32)),
+                    k_new.index((ib..ib + 1, .., 0..num_new_tokens)),
                 );
-                head.value.index_mut(
+                block.value.index_mut(
                     (
                         ..,
-                        head.num_cached_tokens as i32
-                            ..head.num_cached_tokens as i32 + *num_new_tokens as i32,
+                        ..,
+                        num_cached_tokens..num_cached_tokens + num_new_tokens,
                     ),
-                    v_new.index((ib as i32, .., 0..*num_new_tokens as i32)),
+                    v_new.index((ib..ib + 1, .., 0..num_new_tokens)),
                 );
-                head.num_cached_tokens += *num_new_tokens;
-            }
-            let k = stack(
-                &inputs
-                    .iter()
-                    .map(|(_, kv_cache, _, _)| {
-                        kv_cache.heads[block].key.clone().index((.., ..max_seq_len))
-                    })
-                    .collect_vec(),
-                0,
-            )
-            .unwrap();
+                block.num_cached_tokens += num_new_tokens as usize;
 
-            let v = stack(
-                &inputs
-                    .iter()
-                    .map(|(_, kv_cache, _, _)| {
-                        kv_cache.heads[block]
-                            .value
-                            .clone()
-                            .index((.., ..max_seq_len))
-                    })
-                    .collect_vec(),
-                0,
-            )
-            .unwrap();
+                // calculate attention
+                let k = block.key.index((.., .., ..seq_len));
+                let v = block.value.index((.., .., ..seq_len));
+                let q = q.index((ib..ib + 1, .., ..num_new_tokens));
 
-            let mask = Array::from_iter(
-                inputs.iter().flat_map(|(_, _, seq, new_len)| {
-                    (0..20).flat_map(move |_head| {
-                        (0..max_new_seq_len as usize).flat_map(move |x| {
-                            (0..max_seq_len as usize).map(move |y| x + seq.len() - new_len >= y)
-                        })
-                    })
-                }),
-                &[b, 20, max_new_seq_len, max_seq_len],
-            );
-
-            let head_dim = q.shape()[3];
-            let scale = 1.0 / (head_dim as f32).sqrt();
-            let attn_output =
-                fast::scaled_dot_product_attention(q.clone(), k.clone(), v, scale, &mask, None)
+                let head_dim = q.shape()[3];
+                let scale = 1.0 / (head_dim as f32).sqrt();
+                let res = fast::scaled_dot_product_attention(q, k, v, scale, Causal, None)
                     .unwrap()
                     .transpose_axes(&[0, 2, 1, 3])
                     .unwrap()
-                    .reshape(&[x.shape()[0], x.shape()[1], -1])
+                    .reshape(&[1, num_new_tokens, -1])
                     .unwrap();
-
+                attn_output.index_mut((ib..ib + 1, ..num_new_tokens), res);
+            }
             let attn_output = self
                 .model
                 .linear(&format!("{name}.self_attn.out_proj"), attn_output);
@@ -343,8 +313,8 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
             let scale = 1.0 / (head_dim as f32).sqrt();
             let mut attn_output = Array::zeros::<f16>(&[b, max_new_seq_len, 1280]).unwrap();
             for (ib, (audio, _, _, _)) in inputs.iter().enumerate() {
-                let k = audio.cross_kv.heads[block].key.clone();
-                let v = audio.cross_kv.heads[block].value.clone();
+                let k = audio.cross_kv.blocks[block].key.clone();
+                let v = audio.cross_kv.blocks[block].value.clone();
                 let q = q.index(ib as i32..ib as i32 + 1);
 
                 let res =
@@ -424,7 +394,7 @@ struct Kv {
 
 #[derive(Clone)]
 struct KvCache {
-    heads: Vec<Kv>,
+    blocks: Vec<Kv>,
 }
 
 fn mlx_array_to_ndarray<T: ArrayElement + Clone>(x: Array) -> ArrayD<T> {
