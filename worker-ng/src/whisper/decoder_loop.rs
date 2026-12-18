@@ -1220,8 +1220,9 @@ impl<'w> WhisperTranscriptionSession<'w> {
                         softmax(result_slice.into_dyn(), Axis(0)).into_dimensionality().unwrap();
 
                     let eot_prob = token_probs[self.whisper.tokenizer.endoftext() as usize];
+                    let logprob_sum = sequence_data.logprob_sum_normalized();
                     for (token, &token_prob) in token_probs.iter().enumerate() {
-                        let total_logprob = sequence_data.logprob_sum_normalized_with_token_appended(token_prob.ln());
+                        let total_logprob = (logprob_sum + token_prob.ln()) / (sequence_data.len() + 1) as f32;
                         best.insert(
                             total_logprob,
                             TopNEntry { candidate_idx, token: token as i64, token_prob, eot_prob },
