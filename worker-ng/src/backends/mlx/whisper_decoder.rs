@@ -1,6 +1,7 @@
 use crate::{
-    backends::mlx::layers::WeightlessMLXModel, safetensors_reader::SafetensorsFile,
-    whisper::decoder::WhisperDecoderBackend,
+    backends::mlx::layers::WeightlessMLXModel,
+    safetensors_reader::SafetensorsFile,
+    whisper::{decoder::WhisperDecoderBackend, handle::Handle},
 };
 use anyhow::{Context, Result};
 use half::f16;
@@ -14,7 +15,7 @@ use mlx_rs::{
         stack,
     },
 };
-use ndarray::{Array4, ArrayD, s};
+use ndarray::ArrayD;
 use std::sync::Mutex;
 
 const ALIGNMENT_HEADS_WHISPER_LARGE_V3_TURBO: &[&[(usize, usize)]] = &[
@@ -41,8 +42,15 @@ impl WhisperDecoderMlx {
 }
 
 struct AudioChunkHandle {
+    id: Handle,
     cross_kv: KvCache,
 }
+impl PartialEq for AudioChunkHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
 struct SequenceHandle {
     tokens: Vec<i64>,
     kv_cache: Mutex<KvCache>,
@@ -74,9 +82,9 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
                             &format!("{name}.layers.{i}.encoder_attn.k_proj"),
                             chunk.clone(),
                         )
-                        .reshape(&[1500, 20 as i32, -1])
+                        .reshape(&[1, 1500, 20 as i32, -1])
                         .unwrap()
-                        .transpose_axes(&[1, 0, 2])
+                        .transpose_axes(&[0, 2, 1, 3])
                         .unwrap();
                     let value = self
                         .model
@@ -84,9 +92,9 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
                             &format!("{name}.layers.{i}.encoder_attn.v_proj"),
                             chunk.clone(),
                         )
-                        .reshape(&[1500, 20 as i32, -1])
+                        .reshape(&[1, 1500, 20 as i32, -1])
                         .unwrap()
-                        .transpose_axes(&[1, 0, 2])
+                        .transpose_axes(&[0, 2, 1, 3])
                         .unwrap();
                     Kv {
                         key,
@@ -98,6 +106,7 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
 
             to_return.push(crate::whisper::decoder::AudioChunkHandle::downcast(
                 AudioChunkHandle {
+                    id: Handle::new(),
                     cross_kv: KvCache { heads },
                 },
             ));
@@ -214,10 +223,8 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
 
         let x = x + positional_embedding; // [b, max_seq_len, 1280]
 
-        let mut alignment_weights =
-            Array4::<f32>::zeros([b as usize, 6, max_new_seq_len as usize, 1500]);
+        let mut alignment_weights = Array::zeros::<f16>(&[b, 6, max_new_seq_len, 1500]).unwrap();
         let mut x = x;
-
         let n_head = 20;
         for block in 0..4 {
             // this is a residual attention block
@@ -334,50 +341,40 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
                 .transpose_axes(&[0, 2, 1, 3])
                 .unwrap();
 
-            let k = stack(
-                &inputs
-                    .iter()
-                    .map(|(audio, _, _, _)| audio.cross_kv.heads[block].key.clone())
-                    .collect_vec(),
-                0,
-            )
-            .unwrap();
-
-            let v = stack(
-                &inputs
-                    .iter()
-                    .map(|(audio, _, _, _)| audio.cross_kv.heads[block].value.clone())
-                    .collect_vec(),
-                0,
-            )
-            .unwrap();
-
             let head_dim = q.shape()[3];
             let scale = 1.0 / (head_dim as f32).sqrt();
-            let attn_output =
-                fast::scaled_dot_product_attention(q.clone(), k.clone(), v, scale, None, None)
-                    .unwrap()
+            let mut attn_output = Array::zeros::<f16>(&[b, max_new_seq_len, 1280]).unwrap();
+            for (ib, (audio, _, _, _)) in inputs.iter().enumerate() {
+                let k = audio.cross_kv.heads[block].key.clone();
+                let v = audio.cross_kv.heads[block].value.clone();
+                let q = q.index(ib as i32..ib as i32 + 1);
+
+                let res =
+                    fast::scaled_dot_product_attention(q.clone(), k.clone(), v, scale, None, None)
+                        .unwrap();
+                let res = res
                     .transpose_axes(&[0, 2, 1, 3])
                     .unwrap()
-                    .reshape(&[b, max_new_seq_len, -1])
+                    .reshape(&[1, max_new_seq_len, 1280])
                     .unwrap();
+                attn_output.index_mut(ib as i32..ib as i32 + 1, res);
+
+                for (i, head) in ALIGNMENT_HEADS_WHISPER_LARGE_V3_TURBO[block] {
+                    let w = (q.index((.., *head as i32)) * scale)
+                        .matmul(
+                            k.index((.., *head as i32))
+                                .transpose_axes(&[0, 2, 1])
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    alignment_weights.index_mut((ib as i32..ib as i32 + 1, *i as i32), w);
+                }
+            }
+
             let attn_output = self
                 .model
                 .linear(&format!("{name}.encoder_attn.out_proj"), attn_output);
             x = x + attn_output;
-
-            // collect alignment heads
-            for (i, head) in ALIGNMENT_HEADS_WHISPER_LARGE_V3_TURBO[block] {
-                let w = (q.index((.., *head as i32)) * scale)
-                    .matmul(
-                        k.index((.., *head as i32))
-                            .transpose_axes(&[0, 2, 1])
-                            .unwrap(),
-                    )
-                    .unwrap();
-                let w = mlx_array_to_ndarray(w);
-                alignment_weights.slice_mut(s![.., *i, .., ..]).assign(&w);
-            }
 
             let mlp = self
                 .model
@@ -413,7 +410,9 @@ impl WhisperDecoderBackend for WhisperDecoderMlx {
 
         Ok((
             token_logits.into_dimensionality().unwrap(),
-            alignment_weights,
+            mlx_array_to_ndarray(alignment_weights)
+                .into_dimensionality()
+                .unwrap(),
         ))
     }
 }
