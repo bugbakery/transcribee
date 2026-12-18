@@ -385,7 +385,7 @@ impl SequenceData {
                 to_return
                     .all_token_data()
                     .last()
-                    .and_then(|v| v.tokens_since_last_punct)
+                    .and_then(|v| v.tokens_since_last_punct.map(|x| x + 1))
                     .unwrap_or(0)
             }),
         };
