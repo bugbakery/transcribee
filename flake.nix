@@ -35,7 +35,7 @@
 
           # for ctranslate2
           pkgs.stdenv.cc.cc.lib
-
+        ] ++ pkgs.lib.optionals (!pkgs.stdenv.isDarwin) [
           # for openvino NPU
           pkgs.intel-compute-runtime
           pkgs.level-zero
@@ -95,13 +95,15 @@
             pkgs.lame
             pkgs.libz
             pkgs.onnxruntime
-            pkgs.intel-compute-runtime
-            pkgs.intel-npu-driver
-            pkgs.intel-gmmlib
             pkgs.gcc
             pkgs.nasm
             pkgs.libclang
           ] ++ pkgs.lib.optionals (!pkgs.stdenv.isDarwin) [
+            # new rust worker
+            pkgs.intel-compute-runtime
+            pkgs.intel-npu-driver
+            pkgs.intel-gmmlib
+
             # required by desktop
             pkgs.libsoup_3
             pkgs.webkitgtk_4_1
