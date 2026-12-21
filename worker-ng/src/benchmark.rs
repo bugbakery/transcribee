@@ -61,7 +61,7 @@ pub async fn benchmark_whisper(model_files: &WhisperModelFiles) -> Result<()> {
                 let start = Instant::now();
                 for _ in 0..10 {
                     for (_, seq) in inputs.iter_mut() {
-                        *seq = backend.append_token_to_sequence(&seq, 0).unwrap();
+                        *seq = backend.append_token_to_sequence(seq, 0).unwrap();
                     }
                     backend.forward(&inputs).unwrap();
                 }
