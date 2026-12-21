@@ -2,7 +2,7 @@
   description = "transcribee monorepo";
 
   inputs = {
-    nixpkgs.url = "https://channels.nixos.org/nixos-26.05/nixexprs.tar.zst";
+    nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst";
     flake-utils.url = "github:numtide/flake-utils";
     nixgl = {
       url = "github:nix-community/nixGL";
@@ -35,6 +35,11 @@
 
           # for ctranslate2
           pkgs.stdenv.cc.cc.lib
+        ] ++ pkgs.lib.optionals (!pkgs.stdenv.isDarwin) [
+          # for openvino NPU
+          pkgs.intel-compute-runtime
+          pkgs.level-zero
+          pkgs.intel-npu-driver
         ];
       in
       {
@@ -84,7 +89,21 @@
             pkgs.redis
 
             pkgs.glibcLocales
+
+            # new rust worker
+            pkgs.bzip2
+            pkgs.lame
+            pkgs.libz
+            pkgs.onnxruntime
+            pkgs.gcc
+            pkgs.nasm
+            pkgs.libclang
           ] ++ pkgs.lib.optionals (!pkgs.stdenv.isDarwin) [
+            # new rust worker
+            pkgs.intel-compute-runtime
+            pkgs.intel-npu-driver
+            pkgs.intel-gmmlib
+
             # required by desktop
             pkgs.libsoup_3
             pkgs.webkitgtk_4_1
@@ -104,6 +123,7 @@
 
               export TRANSCRIBEE_DYLD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath ld_packages}
               export LD_LIBRARY_PATH=$LD_SEARCH_PATH:$TRANSCRIBEE_DYLD_LIBRARY_PATH
+              export LIBCLANG_PATH=${pkgs.libclang.lib}/lib
             ''
             + pkgs.lib.optionalString pkgs.stdenv.isDarwin ''
               export CPPFLAGS="-I${pkgs.libcxx.dev}/include/c++/v1"
@@ -112,6 +132,10 @@
 
               # use external xcode
               export SDK_ROOT=/Applications/Xcode.app/Contents/Developer
+
+              # macOS 11 is the first macOS that supports arm, thus we target that
+              export CXXFLAGS="-mmacosx-version-min=11.0"
+              export MACOSX_DEPLOYMENT_TARGET=11.0
             ''
             + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
               # setup nix mesa on non-nixos env variables
@@ -123,6 +147,8 @@
               _doit
               export XDG_DATA_DIRS="${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}:${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}:$XDG_DATA_DIRS"
               export GST_PLUGIN_SYSTEM_PATH_1_0="${pkgs.gst_all_1.gst-plugins-base}/lib/gstreamer-1.0/:${pkgs.gst_all_1.gst-plugins-good}/lib/gstreamer-1.0/:${pkgs.gst_all_1.gst-plugins-bad}/lib/gstreamer-1.0/:${pkgs.gst_all_1.gstreamer.out}/lib/gstreamer-1.0/"
+              export ORT_DYLIB_PATH="${pkgs.onnxruntime}/lib/libonnxruntime.so"
+              export OCL_ICD_VENDORS="${pkgs.intel-compute-runtime}/etc/OpenCL/vendors"
             '';
         };
       }
