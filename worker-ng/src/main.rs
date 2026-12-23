@@ -12,6 +12,7 @@ mod audio_reader;
 mod backends;
 mod benchmark;
 mod model_downloader;
+mod reencode;
 mod safetensors_reader;
 mod transcribee_api_client;
 mod transcribee_worker;
@@ -56,7 +57,8 @@ async fn main() -> Result<()> {
             Command::new("work")
                 .about("work as a transcribee worker")
                 .arg(Arg::new("coordinator").long("coordinator").required(true))
-                .arg(Arg::new("token").long("token").required(true)),
+                .arg(Arg::new("token").long("token").required(true))
+                .arg(Arg::new("task_types").long("task-types").required(false)),
         )
         .subcommand(
             Command::new("transcribe")
