@@ -40,6 +40,9 @@
           pkgs.intel-compute-runtime
           pkgs.level-zero
           pkgs.intel-npu-driver
+
+          # for onnxruntime webgpu -> vulkan
+          pkgs.vulkan-loader
         ];
       in
       {
