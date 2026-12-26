@@ -1,15 +1,18 @@
 use crate::audio_reader::AudioReader;
+use crate::reencode::process_reencode;
 use crate::transcribee_api_client::{
-    Task, TaskParameters, TaskProgress, TranscribeeWorkerApiClient,
+    Document, Task, TaskParameters, TaskProgress, TaskType, TranscribeTaskParameters,
+    TranscribeeWorkerApiClient,
 };
 use crate::whisper::decoder_loop::WhisperBar;
 use crate::whisper::models::WHISPER_LARGE_V3_TURBO;
 use crate::whisper::select_backend::select_backend;
-use anyhow::{Ok, Result};
+use anyhow::Result;
 use automerge::transaction::Transactable;
 use automerge::{Automerge, ReadDoc};
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
+use std::env;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -21,13 +24,14 @@ use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tracing::{Level, event};
 
-pub async fn run_worker(base_url: &str, token: &str) -> Result<()> {
+pub async fn run_worker(base_url: &str, token: &str, task_types: &[TaskType]) -> Result<()> {
+    let is_desktop = matches!(env::var("WORKER_TYPE"), Ok(s) if s == "desktop");
     let client = Arc::new(tokio::sync::Mutex::new(TranscribeeWorkerApiClient::new(
-        base_url, token,
+        base_url, token, is_desktop,
     )));
 
     loop {
-        let task = match client.lock().await.claim_unassigned_task().await {
+        let task = match client.lock().await.claim_unassigned_task(task_types).await {
             Result::Ok(task) => task,
             Err(e) => {
                 event!(Level::ERROR, "could not reach coordinator: {e:?}");
@@ -65,15 +69,24 @@ pub async fn run_worker(base_url: &str, token: &str) -> Result<()> {
                     }
                     sleep(Duration::from_secs(1)).await;
                 }
-                Ok(())
+                anyhow::Ok(())
             })
         };
-
-        let result = process_task(&task, should_continue, progress, client.clone()).await;
+        event!(
+            Level::INFO,
+            "processing {:?} task {}",
+            task.task_type,
+            task.id
+        );
+        let result = process_task(&task, should_continue.clone(), progress, client.clone()).await;
+        should_continue.store(false, Relaxed);
         let _ = keepalive.await;
         let mark_result = match result {
             Result::Ok(()) => client.lock().await.task_mark_completed(&task.id).await,
-            Err(_) => client.lock().await.task_mark_failed(&task.id).await,
+            Err(e) => {
+                event!(Level::ERROR, "task failed: {e:?}");
+                client.lock().await.task_mark_failed(&task.id).await
+            }
         };
         if let Err(e) = mark_result {
             event!(Level::ERROR, "marking task failed: {e:?}");
@@ -83,6 +96,45 @@ pub async fn run_worker(base_url: &str, token: &str) -> Result<()> {
 
 pub async fn process_task(
     task: &Task,
+    should_continue: Arc<AtomicBool>,
+    progress: Arc<Mutex<TaskProgress>>,
+    client: Arc<tokio::sync::Mutex<TranscribeeWorkerApiClient>>,
+) -> Result<()> {
+    match task.task_type {
+        crate::transcribee_api_client::TaskType::Transcribe => {
+            let TaskParameters::Transcribe(task_parameters) = &task.task_parameters else {
+                unreachable!()
+            };
+            process_transcribe(
+                &task.document,
+                task_parameters,
+                should_continue.clone(),
+                progress,
+                client,
+            )
+            .await?
+        }
+        crate::transcribee_api_client::TaskType::Reencode => {
+            let TaskParameters::Reencode(task_parameters) = &task.task_parameters else {
+                unreachable!()
+            };
+            process_reencode(
+                &task.document,
+                task_parameters,
+                should_continue.clone(),
+                progress,
+                client,
+            )
+            .await?
+        }
+        _ => unimplemented!(),
+    }
+    Ok(())
+}
+
+pub async fn process_transcribe(
+    document: &Document,
+    task_parameters: &TranscribeTaskParameters,
     should_continue: Arc<AtomicBool>,
     progress: Arc<Mutex<TaskProgress>>,
     client: Arc<tokio::sync::Mutex<TranscribeeWorkerApiClient>>,
@@ -107,22 +159,18 @@ pub async fn process_task(
 
     let mut whisper = select_backend(&model)?;
 
-    let media_file = task.document.media_files.first().unwrap();
+    let media_file = document.media_files.first().unwrap();
     let media_file = client.lock().await.get_media(media_file).await?;
     let ar = AudioReader::new(&media_file.path)?;
 
-    let language = if let TaskParameters::Transcribe(params) = &task.task_parameters {
-        if params.lang == "auto" {
-            None
-        } else {
-            Some(params.lang.clone())
-        }
+    let language = if task_parameters.lang == "auto" {
+        None
     } else {
-        unreachable!()
+        Some(task_parameters.lang.clone())
     };
 
     let ws = Arc::new(tokio::sync::Mutex::new(
-        client.lock().await.get_websocket(&task.document).await?,
+        client.lock().await.get_websocket(document).await?,
     ));
     let ws_ping_responder = {
         let should_continue = should_continue.clone();
@@ -147,7 +195,7 @@ pub async fn process_task(
         doc.put(automerge::ROOT, "version", 1)?;
         doc.put_object(automerge::ROOT, "children", automerge::ObjType::List)?;
         doc.put_object(automerge::ROOT, "speaker_names", automerge::ObjType::List)?;
-        Ok(())
+        anyhow::Ok(())
     })
     .unwrap();
     ws.lock()
@@ -180,7 +228,7 @@ pub async fn process_task(
                     doc.put(&child, "conf_ts", timing.conf_ts as f64)?;
                 }
             }
-            Ok(())
+            anyhow::Ok(())
         })
         .unwrap();
 
