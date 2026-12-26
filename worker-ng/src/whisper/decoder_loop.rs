@@ -628,11 +628,19 @@ impl<'w> WhisperTranscriptionSession<'w> {
             );
 
             // this assumes that combine decoded takes as much as possible from with_context
-            with_context.combine_decoded(
+            let result = with_context.combine_decoded(
                 &without_context,
                 offset_in_with_context + overlap_len - 1,
-                offset_in_without_context,
-            )
+                offset_in_without_context + overlap_len - 1,
+            );
+            event!(Level::DEBUG, chunk_idx, "result:");
+            event!(
+                Level::DEBUG,
+                chunk_idx,
+                "{}",
+                self.whisper.tokenizer.decode(result.all_tokens())
+            );
+            result
         }
     }
 

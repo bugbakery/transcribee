@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
                 .unwrap(),
         )
         .with(venator::Venator::default())
-        // to view in perfetto: SELECT EXTRACT_ARG(arg_set_id, 'debug.message'), EXTRACT_ARG(arg_set_id, 'debug.chunk_idx') FROM INSTANT
+        // to view in perfetto: SELECT EXTRACT_ARG(arg_set_id, 'debug.message') as msg, EXTRACT_ARG(arg_set_id, 'debug.chunk_idx') as chunk_idx FROM INSTANT
         .with(
             tracing_perfetto::PerfettoLayer::new(std::sync::Mutex::new(
                 std::fs::File::create("target/trace.pftrace").unwrap(),
