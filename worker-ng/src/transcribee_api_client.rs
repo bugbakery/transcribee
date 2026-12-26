@@ -183,7 +183,9 @@ impl TranscribeeWorkerApiClient {
     ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
         let (ws_stream, _) = connect_async(format!(
             "{}/api/v1/documents/sync/{}/?authorization={}",
-            self.base_url.replace("http://", "ws://"),
+            self.base_url
+                .replace("http://", "ws://")
+                .replace("https://", "wss://"),
             document.id,
             format_args!("Worker%20{}", self.token)
         ))
