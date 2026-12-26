@@ -2,7 +2,7 @@ use crate::audio_reader::AudioReader;
 use crate::benchmark::{benchmark_whisper, get_system_string};
 use crate::transcribee_api_client::TaskType;
 use crate::transcribee_worker::run_worker;
-use crate::whisper::models::WHISPER_LARGE_V3_TURBO;
+use crate::whisper::models::{WHISPER_LARGE_V3_TURBO, WhisperModelFiles};
 use crate::whisper::select_backend::select_backend;
 use anyhow::{Ok, Result};
 use clap::{Arg, Command};
@@ -80,22 +80,8 @@ async fn main() -> Result<()> {
     if m.subcommand_matches("sysinfo").is_some() {
         println!("{}", get_system_string());
     } else if m.subcommand_matches("benchmark").is_some() {
-        println!("downloading model...");
-        let pb = ProgressBar::new(0).with_message("downloading whisper model");
-
-        let model = WHISPER_LARGE_V3_TURBO;
-        model
-            .weights
-            .ensure_downloaded(|done, total| {
-                pb.set_position(done);
-                pb.set_length(total)
-            })
-            .await?;
-        model
-            .tokenizer
-            .ensure_downloaded(|_done, _total| {})
-            .await?;
-
+        // TODO: this does not actually need the correct model weights: conceive of a mechanism that fakes a safetensors file
+        let model = download_model_if_needed(WHISPER_LARGE_V3_TURBO).await?;
         benchmark_whisper(&model).await?
     } else if let Some(matches) = m.subcommand_matches("work") {
         let base_url = matches.get_one::<String>("coordinator").unwrap();
@@ -109,25 +95,13 @@ async fn main() -> Result<()> {
                 _ => unimplemented!(),
             })
             .collect_vec();
-        event!(Level::DEBUG, "starting worker for task types {task_types:?}");
+        event!(
+            Level::DEBUG,
+            "starting worker for task types {task_types:?}"
+        );
         run_worker(base_url, token, &task_types).await?;
     } else if let Some(matches) = m.subcommand_matches("transcribe") {
-        println!("downloading model...");
-        let pb = ProgressBar::new(0).with_message("downloading whisper model");
-
-        let model = WHISPER_LARGE_V3_TURBO;
-        model
-            .weights
-            .ensure_downloaded(|done, total| {
-                pb.set_position(done);
-                pb.set_length(total)
-            })
-            .await?;
-        model
-            .tokenizer
-            .ensure_downloaded(|_done, _total| {})
-            .await?;
-
+        let model = download_model_if_needed(WHISPER_LARGE_V3_TURBO).await?;
         let mut whisper = select_backend(&model)?;
 
         let f = matches.get_one::<String>("in_file").unwrap();
@@ -141,4 +115,26 @@ async fn main() -> Result<()> {
             .transcribe()?;
     }
     Ok(())
+}
+
+async fn download_model_if_needed(model: WhisperModelFiles) -> Result<WhisperModelFiles> {
+    if model.tokenizer.is_downloaded() && model.weights.is_downloaded() {
+        return Ok(model);
+    }
+
+    event!(Level::INFO, "downloading model...");
+    let pb = ProgressBar::new(0).with_message("downloading whisper model");
+    model
+        .weights
+        .ensure_downloaded(|done, total| {
+            pb.set_position(done);
+            pb.set_length(total)
+        })
+        .await?;
+    model
+        .tokenizer
+        .ensure_downloaded(|_done, _total| {})
+        .await?;
+    event!(Level::INFO, "downloading model done");
+    Ok(model)
 }

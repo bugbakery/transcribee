@@ -17,6 +17,22 @@ pub struct RemoteModelFile {
     pub size: u64,
 }
 impl RemoteModelFile {
+    pub fn is_downloaded(&self) -> bool {
+        let local_path = self.local_path();
+        if local_path.exists() {
+            let actual_size = local_path.metadata().map(|x| x.len());
+            if let Ok(actual_size) = actual_size
+                && actual_size == self.size
+            {
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
     pub async fn ensure_downloaded(
         &self,
         mut progress_callback: impl FnMut(u64, u64),
@@ -65,9 +81,22 @@ impl RemoteModelFile {
 
     pub fn assume_downloaded(&self) -> String {
         let local_path = self.local_path();
-        if !local_path.exists() {
+        if local_path.exists() {
+            let actual_size = local_path
+                .metadata()
+                .with_context(|| format!("could not get length of  file {local_path:?}"))
+                .unwrap()
+                .len();
+            if actual_size == self.size {
+                local_path.into_string().unwrap()
+            } else {
+                panic!(
+                    "model file {local_path:?} exists but has the wrong size (expected: {}, found: {actual_size})",
+                    self.size,
+                )
+            }
+        } else {
             panic!("model file is not downloaded even if we assumed it is")
         }
-        local_path.into_string().unwrap()
     }
 }
