@@ -2,6 +2,7 @@ use std::{collections::HashMap, env::temp_dir, fs, io::Write};
 
 use anyhow::{Context, Ok, Result, bail};
 use futures::StreamExt;
+use itertools::Itertools;
 use reqwest::{Client, RequestBuilder, StatusCode, multipart::Form};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
@@ -30,9 +31,15 @@ impl TranscribeeWorkerApiClient {
         self.is_desktop
     }
 
-    pub async fn claim_unassigned_task(&self) -> Result<Option<Task>> {
+    pub async fn claim_unassigned_task(&self, task_types: &[TaskType]) -> Result<Option<Task>> {
         let result = self
-            .post("/api/v1/tasks/claim_unassigned_task/?task_type=TRANSCRIBE&task_type=REENCODE")
+            .post(&format!(
+                "/api/v1/tasks/claim_unassigned_task/?{}",
+                task_types
+                    .iter()
+                    .map(|ty| format!("task_type={}", serde_plain::to_string(ty).unwrap()))
+                    .join("&")
+            ))
             .send()
             .await?;
         let result = result.error_for_status()?;
@@ -77,7 +84,10 @@ impl TranscribeeWorkerApiClient {
     }
 
     pub async fn set_duration(&self, document_id: &Uuid, duration: f32) -> Result<()> {
-        event!(Level::INFO, "setting duration of document {document_id} to {duration}s");
+        event!(
+            Level::INFO,
+            "setting duration of document {document_id} to {duration}s"
+        );
         self.post(&format!("/api/v1/documents/{document_id}/set_duration/"))
             .json(&serde_json::json!({"duration": duration}))
             .send()
@@ -87,6 +97,7 @@ impl TranscribeeWorkerApiClient {
     }
 
     fn post(&self, api_route: &str) -> RequestBuilder {
+        event!(Level::DEBUG, "post to {api_route}");
         self.client
             .post(format!("{}{}", self.base_url, api_route))
             .header("authorization", format!("Worker {}", self.token))
@@ -140,7 +151,10 @@ impl TranscribeeWorkerApiClient {
         path: String,
         tags: Vec<String>,
     ) -> Result<()> {
-        event!(Level::INFO, "adding media file to document {document_id} with tags {tags:?}");
+        event!(
+            Level::INFO,
+            "adding media file to document {document_id} with tags {tags:?}"
+        );
         if self.is_desktop() {
             self.post(&format!("/api/v1/documents/{document_id}/add_media_file/"))
                 .json(&serde_json::json!({"path": path, "tags": tags}))

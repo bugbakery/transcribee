@@ -1,7 +1,7 @@
 use crate::audio_reader::AudioReader;
 use crate::reencode::process_reencode;
 use crate::transcribee_api_client::{
-    Document, Task, TaskParameters, TaskProgress, TranscribeTaskParameters,
+    Document, Task, TaskParameters, TaskProgress, TaskType, TranscribeTaskParameters,
     TranscribeeWorkerApiClient,
 };
 use crate::whisper::decoder_loop::WhisperBar;
@@ -24,14 +24,14 @@ use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tracing::{Level, event};
 
-pub async fn run_worker(base_url: &str, token: &str) -> Result<()> {
+pub async fn run_worker(base_url: &str, token: &str, task_types: &[TaskType]) -> Result<()> {
     let is_desktop = matches!(env::var("WORKER_TYPE"), Ok(s) if s == "desktop");
     let client = Arc::new(tokio::sync::Mutex::new(TranscribeeWorkerApiClient::new(
         base_url, token, is_desktop,
     )));
 
     loop {
-        let task = match client.lock().await.claim_unassigned_task().await {
+        let task = match client.lock().await.claim_unassigned_task(task_types).await {
             Result::Ok(task) => task,
             Err(e) => {
                 event!(Level::ERROR, "could not reach coordinator: {e:?}");
@@ -72,7 +72,12 @@ pub async fn run_worker(base_url: &str, token: &str) -> Result<()> {
                 anyhow::Ok(())
             })
         };
-        event!(Level::INFO, "processing {:?} task {}", task.task_type, task.id);
+        event!(
+            Level::INFO,
+            "processing {:?} task {}",
+            task.task_type,
+            task.id
+        );
         let result = process_task(&task, should_continue.clone(), progress, client.clone()).await;
         should_continue.store(false, Relaxed);
         let _ = keepalive.await;
@@ -81,7 +86,7 @@ pub async fn run_worker(base_url: &str, token: &str) -> Result<()> {
             Err(e) => {
                 event!(Level::ERROR, "task failed: {e:?}");
                 client.lock().await.task_mark_failed(&task.id).await
-            },
+            }
         };
         if let Err(e) = mark_result {
             event!(Level::ERROR, "marking task failed: {e:?}");

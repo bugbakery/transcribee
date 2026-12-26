@@ -51,6 +51,7 @@ automerge = "0.12.0"
 tokio-tungstenite = "0.30.0"
 sentencex = "0.1.35"
 itertools = "0.15.0"
+serde_plain = "1.0.2"
 
 [target.'cfg( target_os = "macos" )'.dependencies]
 burn-tensor = { version = "0.22.0", default-features = false, optional = true, features = [

@@ -1,11 +1,14 @@
 use crate::audio_reader::AudioReader;
 use crate::benchmark::{benchmark_whisper, get_system_string};
+use crate::transcribee_api_client::TaskType;
 use crate::transcribee_worker::run_worker;
 use crate::whisper::models::WHISPER_LARGE_V3_TURBO;
 use crate::whisper::select_backend::select_backend;
 use anyhow::{Ok, Result};
 use clap::{Arg, Command};
 use indicatif::ProgressBar;
+use itertools::Itertools;
+use tracing::{Level, event};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod audio_reader;
@@ -58,7 +61,14 @@ async fn main() -> Result<()> {
                 .about("work as a transcribee worker")
                 .arg(Arg::new("coordinator").long("coordinator").required(true))
                 .arg(Arg::new("token").long("token").required(true))
-                .arg(Arg::new("task_types").long("task-types").required(false)),
+                .arg(
+                    Arg::new("task_types")
+                        .long("task-types")
+                        .value_delimiter(',')
+                        .value_parser(["reencode", "transcribe"])
+                        .default_values(["reencode", "transcribe"])
+                        .required(false),
+                ),
         )
         .subcommand(
             Command::new("transcribe")
@@ -90,7 +100,17 @@ async fn main() -> Result<()> {
     } else if let Some(matches) = m.subcommand_matches("work") {
         let base_url = matches.get_one::<String>("coordinator").unwrap();
         let token = matches.get_one::<String>("token").unwrap();
-        run_worker(base_url, token).await?;
+        let task_types = matches
+            .get_many::<String>("task_types")
+            .unwrap()
+            .map(|ty| match ty.as_str() {
+                "reencode" => TaskType::Reencode,
+                "transcribe" => TaskType::Transcribe,
+                _ => unimplemented!(),
+            })
+            .collect_vec();
+        event!(Level::DEBUG, "starting worker for task types {task_types:?}");
+        run_worker(base_url, token, &task_types).await?;
     } else if let Some(matches) = m.subcommand_matches("transcribe") {
         println!("downloading model...");
         let pb = ProgressBar::new(0).with_message("downloading whisper model");
