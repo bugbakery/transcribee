@@ -1,17 +1,21 @@
 use crate::audio_reader::AudioReader;
 use crate::benchmark::{benchmark_whisper, get_system_string};
+use crate::transcribee_api_client::TaskType;
 use crate::transcribee_worker::run_worker;
 use crate::whisper::models::WHISPER_LARGE_V3_TURBO;
 use crate::whisper::select_backend::select_backend;
 use anyhow::{Ok, Result};
 use clap::{Arg, Command};
 use indicatif::ProgressBar;
+use itertools::Itertools;
+use tracing::{Level, event};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 mod audio_reader;
 mod backends;
 mod benchmark;
 mod model_downloader;
+mod reencode;
 mod safetensors_reader;
 mod transcribee_api_client;
 mod transcribee_worker;
@@ -28,7 +32,7 @@ async fn main() -> Result<()> {
                 .unwrap(),
         )
         .with(venator::Venator::default())
-        // to view in perfetto: SELECT EXTRACT_ARG(arg_set_id, 'debug.message'), EXTRACT_ARG(arg_set_id, 'debug.chunk_idx') FROM INSTANT
+        // to view in perfetto: SELECT EXTRACT_ARG(arg_set_id, 'debug.message') as msg, EXTRACT_ARG(arg_set_id, 'debug.chunk_idx') as chunk_idx FROM INSTANT
         .with(
             tracing_perfetto::PerfettoLayer::new(std::sync::Mutex::new(
                 std::fs::File::create("target/trace.pftrace").unwrap(),
@@ -56,7 +60,15 @@ async fn main() -> Result<()> {
             Command::new("work")
                 .about("work as a transcribee worker")
                 .arg(Arg::new("coordinator").long("coordinator").required(true))
-                .arg(Arg::new("token").long("token").required(true)),
+                .arg(Arg::new("token").long("token").required(true))
+                .arg(
+                    Arg::new("task_types")
+                        .long("task-types")
+                        .value_delimiter(',')
+                        .value_parser(["reencode", "transcribe"])
+                        .default_values(["reencode", "transcribe"])
+                        .required(false),
+                ),
         )
         .subcommand(
             Command::new("transcribe")
@@ -88,7 +100,17 @@ async fn main() -> Result<()> {
     } else if let Some(matches) = m.subcommand_matches("work") {
         let base_url = matches.get_one::<String>("coordinator").unwrap();
         let token = matches.get_one::<String>("token").unwrap();
-        run_worker(base_url, token).await?;
+        let task_types = matches
+            .get_many::<String>("task_types")
+            .unwrap()
+            .map(|ty| match ty.as_str() {
+                "reencode" => TaskType::Reencode,
+                "transcribe" => TaskType::Transcribe,
+                _ => unimplemented!(),
+            })
+            .collect_vec();
+        event!(Level::DEBUG, "starting worker for task types {task_types:?}");
+        run_worker(base_url, token, &task_types).await?;
     } else if let Some(matches) = m.subcommand_matches("transcribe") {
         println!("downloading model...");
         let pb = ProgressBar::new(0).with_message("downloading whisper model");
