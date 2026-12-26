@@ -656,17 +656,37 @@ impl<'w> WhisperTranscriptionSession<'w> {
             ((chunk.end - chunk.start) * 1500. / 30.) as usize,
         );
         let alignment = calculate_alignment(preprocessed.clone())?;
+        let preprocessed_as_prob_dist =
+            preprocessed.clone() - *preprocessed.iter().min_by(|a, b| a.total_cmp(b)).unwrap();
+        let preprocessed_as_prob_dist = preprocessed_as_prob_dist.clone()
+            / preprocessed_as_prob_dist
+                .sum_axis(Axis(1))
+                .insert_axis(Axis(1));
 
         self.timing_helper.output_tokens += sequence_data.decoded_tokens().len();
 
         let mut atoms = vec![];
-        for (token_data, (start, end)) in sequence_data
+        for ((token_data, (start, end)), preprocessed_prob_dist) in sequence_data
             .decoded_token_data()
             .zip(alignment.iter().skip(1).tuple_windows())
+            .zip(preprocessed_as_prob_dist.outer_iter().skip(1))
         {
             let text = self.whisper.tokenizer.decode_single(token_data.token);
             let start = *start as f32 / 1500. * 30. + chunk.start;
             let end = *end as f32 / 1500. * 30. + chunk.start;
+
+            let make_atom_timing = |start: f32, end: f32| {
+                let start_sample = ((start - chunk.start) / 30. * 1500.) as usize;
+                let end_sample = ((end - chunk.start) / 30. * 1500.) as usize;
+                let conf_ts = preprocessed_prob_dist
+                    .slice(s![start_sample..end_sample])
+                    .sum();
+                AtomTiming {
+                    conf_ts,
+                    start,
+                    end,
+                }
+            };
 
             let conf = token_data.logprob.exp();
             if let Some(word) = text.strip_prefix(char::is_whitespace) {
@@ -699,11 +719,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 atoms.push(Atom {
                     conf,
                     text: word.to_string(),
-                    timing: Some(AtomTiming {
-                        start: start + split_time.unwrap_or(0.0),
-                        end,
-                        conf_ts: 1.0,
-                    }),
+                    timing: Some(make_atom_timing(start + split_time.unwrap_or(0.0), end)),
                 });
             } else if let Some(Atom {
                 timing: Some(AtomTiming { end: last_end, .. }),
@@ -741,11 +757,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 atoms.push(Atom {
                     conf,
                     text,
-                    timing: Some(AtomTiming {
-                        conf_ts: 1.0,
-                        start,
-                        end,
-                    }),
+                    timing: Some(make_atom_timing(start, end)),
                 });
             };
         }
@@ -802,11 +814,10 @@ impl<'w> WhisperTranscriptionSession<'w> {
             let rest = self.atoms_left_from_last_bar.split_off(num_atoms);
             let current_bar = std::mem::replace(&mut self.atoms_left_from_last_bar, rest);
 
-            let normalized_bar = self.normalize_atoms_to_all_have_timestamps(&WhisperBar {
+            self.outbox_whisper_bar_if_not_hallucination(WhisperBar {
                 language: self.language.as_ref().unwrap().clone(),
                 atoms: current_bar,
-            });
-            (self.on_new_bar)(normalized_bar);
+            })
         }
 
         if flush {
@@ -814,13 +825,42 @@ impl<'w> WhisperTranscriptionSession<'w> {
                 language: self.language.as_ref().unwrap().clone(),
                 atoms: std::mem::take(&mut self.atoms_left_from_last_bar),
             };
-            let normalized_bar = self.normalize_atoms_to_all_have_timestamps(&bar);
-            (self.on_new_bar)(normalized_bar)
+            self.outbox_whisper_bar_if_not_hallucination(bar);
         }
         Ok(())
     }
 
-    fn normalize_atoms_to_all_have_timestamps(&self, bar: &WhisperBar) -> WhisperBar {
+    pub fn outbox_whisper_bar_if_not_hallucination(&mut self, bar: WhisperBar) {
+        let mut vad_sum = 0.0;
+        let mut vad_count = 0;
+        let mut conf_ts_sum = 0.0;
+        let mut conf_ts_count = 0;
+        for atom in &bar.atoms {
+            if let Some(timing) = atom.timing {
+                let samples = &self.vad_samples[(timing.start * self.vad_sample_rate) as usize
+                    ..(timing.end * self.vad_sample_rate) as usize];
+                vad_sum += samples.iter().sum::<f32>();
+                vad_count += samples.len();
+                conf_ts_sum += timing.conf_ts;
+                conf_ts_count += 1;
+            }
+        }
+        let vad_mean = vad_sum / vad_count as f32;
+        let _conf_ts_mean = conf_ts_sum / conf_ts_count as f32;
+        if vad_mean < 0.5 {
+            event!(
+                Level::WARN,
+                "not emitting bar because it might be a hallucination. Its mean vad value is too low ({vad_mean}): '{}' ",
+                bar.as_string()
+            );
+            return;
+        }
+
+        let normalized_bar = self.normalize_atoms_to_all_have_timestamps(bar);
+        (self.on_new_bar)(normalized_bar);
+    }
+
+    fn normalize_atoms_to_all_have_timestamps(&self, bar: WhisperBar) -> WhisperBar {
         let mut no_consequtive_untimed: Vec<Atom> = vec![];
         // merge all consecutive non-timed atoms
         for atom in &bar.atoms {
