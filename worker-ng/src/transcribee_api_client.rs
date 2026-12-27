@@ -5,11 +5,12 @@ use futures::StreamExt;
 use itertools::Itertools;
 use reqwest::{Client, RequestBuilder, StatusCode, multipart::Form};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, task::spawn_blocking};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::{Level, event};
 use uuid::Uuid;
 
+#[derive(Clone)]
 pub struct TranscribeeWorkerApiClient {
     is_desktop: bool,
     client: Client,
@@ -147,7 +148,7 @@ impl TranscribeeWorkerApiClient {
     }
     pub async fn add_document_media_file(
         &self,
-        document_id: &Uuid,
+        document_id: Uuid,
         path: String,
         tags: Vec<String>,
     ) -> Result<()> {
@@ -155,24 +156,32 @@ impl TranscribeeWorkerApiClient {
             Level::INFO,
             "adding media file to document {document_id} with tags {tags:?}"
         );
-        if self.is_desktop() {
-            self.post(&format!("/api/v1/documents/{document_id}/add_media_file/"))
-                .json(&serde_json::json!({"path": path, "tags": tags}))
-                .send()
-                .await?
-                .error_for_status()?;
-        } else {
-            let mut form = Form::new().file("file", path).await?;
-            for tag in tags {
-                form = form.text("tags", tag);
-            }
+        let client = self.clone();
+        spawn_blocking(async move || {
+            if client.is_desktop() {
+                client
+                    .post(&format!("/api/v1/documents/{document_id}/add_media_file/"))
+                    .json(&serde_json::json!({"path": path, "tags": tags}))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+            } else {
+                let mut form = Form::new().file("file", path).await?;
+                for tag in tags {
+                    form = form.text("tags", tag);
+                }
 
-            self.post(&format!("/api/v1/documents/{document_id}/add_media_file/"))
-                .multipart(form)
-                .send()
-                .await?
-                .error_for_status()?;
-        }
+                client
+                    .post(&format!("/api/v1/documents/{document_id}/add_media_file/"))
+                    .multipart(form)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+            }
+            Ok(())
+        })
+        .await?
+        .await?;
 
         Ok(())
     }

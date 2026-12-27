@@ -303,7 +303,7 @@ pub async fn process_reencode(
         client
             .lock()
             .await
-            .add_document_media_file(&document.id, path.into_string().unwrap(), tags)
+            .add_document_media_file(document.id, path.into_string().unwrap(), tags)
             .await?;
     }
 
