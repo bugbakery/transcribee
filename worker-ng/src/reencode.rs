@@ -13,6 +13,7 @@ use std::{
     fs::File,
     io::Write,
     mem,
+    os::unix::fs::MetadataExt,
     path::PathBuf,
     str::FromStr,
     sync::{
@@ -296,15 +297,26 @@ pub async fn process_reencode(
         "re encoding {}s took {}s ({}x realtime)",
         duration_s,
         reencode_duration,
-        reencode_duration / duration_s
+        duration_s / reencode_duration
     );
 
     for (tags, path) in to_upload {
+        let start = Instant::now();
         client
             .lock()
             .await
-            .add_document_media_file(document.id, path.into_string().unwrap(), tags)
+            .add_document_media_file(document.id, path.clone().into_string().unwrap(), tags)
             .await?;
+        let elapsed_s = start.elapsed().as_secs_f32();
+        let mb = path
+            .metadata()
+            .map(|meta| meta.size() as f32 / 1024. / 1024.)
+            .unwrap_or(f32::NAN);
+        event!(
+            Level::INFO,
+            "upload of {mb} MB took {elapsed_s}s ({} MB/s)",
+            mb / elapsed_s
+        );
     }
 
     progress.lock().unwrap().progress = Some(1.0);
