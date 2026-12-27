@@ -256,6 +256,14 @@ class Worker:
             async with doc.transaction("") as d:
                 subtitle_reflow_impl(d)
 
+        logging.info(
+            f"Marking reflow successful {task.document.id=}"
+        )
+        self.api_client.post(
+            f"documents/{task.document.id}/add_reflow_result/?task_id={task.id}",
+            json = {}
+        )
+
     def generate_waveform_file(self, audio_path: Path, output_path: Path):
         chunk_size = 128
 

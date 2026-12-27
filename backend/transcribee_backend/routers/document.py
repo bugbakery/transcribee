@@ -673,18 +673,40 @@ async def add_export_result(
     await redis_task_channel.put_result(task_id, result.model_dump_json())
 
 
+@document_router.post("/{document_id}/add_reflow_result/")
+async def add_export_result(
+    task_id: str,
+    auth: AuthInfo = Depends(get_doc_worker_auth),
+    redis_task_channel: RedisTaskChannel = Depends(get_redis_task_channel),
+) -> None:
+    await redis_task_channel.put_result(task_id, "")
+
+
 @document_router.get("/{document_id}/subtitle_reflow/")
 async def subtitle_reflow(
     auth: AuthInfo = Depends(get_doc_min_readwrite_auth),
+    redis_task_channel: RedisTaskChannel = Depends(get_redis_task_channel),
     session: Session = Depends(get_session),
     baseUrl: BaseUrl = Depends(get_base_url),
 ):
+    speaker_identification_task = None
+    for task in auth.document.tasks:
+        if task.task_type == TaskType.IDENTIFY_SPEAKERS:
+            speaker_identification_task = task
+
+    if speaker_identification_task is None:
+        return "Error: Tried to reflow document without speaker identification"
+
+    session.add(speaker_identification_task)
+
     reflow_task = Task(
         task_type=TaskType.SUBTITLE_REFLOW,
         task_parameters=SubtitleReflowTaskParameters().model_dump(),
         document_id=auth.document.id,
+        dependencies=[speaker_identification_task],
     )
     session.add(reflow_task)
     session.commit()
 
-    return auth.document.as_api_document(baseUrl=baseUrl)
+    result = await redis_task_channel.wait_for_result(str(reflow_task.id))
+    return "success"

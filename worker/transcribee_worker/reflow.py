@@ -17,6 +17,7 @@ from transcribee_proto.document import (
 from transcribee_proto.document import (
     Document as EditorDocument,
 )
+from .text_util import reflow_text
 
 
 def get_speaker_name(
