@@ -46,7 +46,7 @@ jobs:
   build-worker-bundles:
     strategy:
       matrix:
-        target: [darwin-aarch64, darwin-x86_64, linux-aarch64, linux-x86_64, win-x86_64]
+        target: [darwin-aarch64, darwin-x86_64, linux-x86_64]
 
     runs-on: ubuntu-latest
     steps:
@@ -178,7 +178,7 @@ jobs:
   build-desktop-linux:
     strategy:
       matrix:
-        target: [x86_64, aarch64]
+        target: [x86_64]
     runs-on: ubuntu-22.04${{ case(matrix.target == 'aarch64', '-arm', '') }}
     steps:
       - uses: actions/checkout@v6
@@ -232,7 +232,6 @@ jobs:
       - push-docker-backend
       - push-docker-worker
       - build-desktop-macos
-      - build-desktop-windows
       - build-desktop-linux
     runs-on: ubuntu-latest
     env:
