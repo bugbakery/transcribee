@@ -77,6 +77,23 @@ def ensure_trailing_space(par: Paragraph):
         last_child.text += " "
 
 
+def normalize_for_automerge(value):
+    def normalize_value(k, v):
+        if isinstance(v, int):
+            value[k] = float(v)
+        if isinstance(v, str):
+            value[k] = automerge.Text(v)
+        else:
+            normalize_for_automerge(v)
+
+    if isinstance(value, dict):
+        for k, v in value.items():
+            normalize_value(k, v)
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            normalize_value(i, item)
+
+
 def emit_paragraph(
     tx, speaker: str | None, pars: list[Paragraph], config: ReflowSettings
 ):
@@ -90,9 +107,9 @@ def emit_paragraph(
     # TODO(multilang): assert these are all the same lang?
     lang = pars[0].lang
 
-    tx.children.append(
-        Paragraph(speaker=speaker, children=atoms, lang=lang).model_dump()
-    )
+    val = Paragraph(speaker=speaker, children=atoms, lang=lang).model_dump()
+    normalize_for_automerge(val)
+    tx.children.append(val)
 
 
 # TODO: connect reflow settings to API
