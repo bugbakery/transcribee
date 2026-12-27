@@ -1,6 +1,6 @@
 use std::{collections::HashMap, env::temp_dir, fs, io::Write};
 
-use anyhow::{Context, Ok, Result, bail};
+use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use itertools::Itertools;
 use reqwest::{Client, RequestBuilder, StatusCode, multipart::Form};
@@ -49,17 +49,29 @@ impl TranscribeeWorkerApiClient {
     }
 
     /// returns if the task should continue
-    pub async fn task_keepalive(&self, task_id: &Uuid, progress: &TaskProgress) -> Result<bool> {
+    pub async fn task_keepalive(&self, task_id: &Uuid, progress: &TaskProgress) -> bool {
         let result = self
             .post(&format!("/api/v1/tasks/{task_id}/keepalive/"))
             .json(progress)
             .send()
-            .await?;
-        if result.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
+            .await;
+
+        if let Ok(result) = &result
+            && result.status() == StatusCode::NOT_FOUND {
+                // this indicates explicitly that the task is cancelled
+                // for all other errors, we assume, that the backend is just flaky
+                // and ignore them (see below).
+                return false;
+            }
+
+        if let Err(e) = result.and_then(|r| r.error_for_status()) {
+            // we ignore if the backend behaves wieredly (is down or sth)
+            event!(
+                Level::ERROR,
+                "error while sending keepalive for task {task_id}: {e}"
+            );
         }
-        result.error_for_status()?;
-        Ok(true)
+        true
     }
 
     pub async fn task_mark_completed(&self, task_id: &Uuid) -> Result<()> {
@@ -178,7 +190,7 @@ impl TranscribeeWorkerApiClient {
                     .await?
                     .error_for_status()?;
             }
-            Ok(())
+            anyhow::Ok(())
         })
         .await?
         .await?;

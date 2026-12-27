@@ -64,9 +64,7 @@ pub async fn run_worker(base_url: &str, token: &str, task_types: &[TaskType]) ->
                         .await
                         .task_keepalive(&task.id, &progress)
                         .await;
-                    if let Result::Ok(task_still_exists) = task_still_exists {
-                        should_continue.fetch_and(task_still_exists, Relaxed);
-                    }
+                    should_continue.fetch_and(task_still_exists, Relaxed);
                     sleep(Duration::from_secs(1)).await;
                 }
                 anyhow::Ok(())
