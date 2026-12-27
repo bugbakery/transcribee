@@ -184,13 +184,12 @@ pub async fn process_reencode(
                 document.id,
                 profile_name.replace(':', "_")
             ));
-            let mut output = Output::new(output_path.to_str().unwrap())
+            let output = Output::new(output_path.to_str().unwrap())
                 .set_format(profile.container)
                 .set_audio_channels(profile.audio.channels)
                 .set_audio_bitrate(profile.audio.bitrate)
                 .set_audio_codec(profile.audio.codec);
-            to_upload.push((tags, output_path));
-            if let Some(video_options) = &profile.video {
+            let output = if let Some(video_options) = &profile.video {
                 let Some(StreamInfo::Video {
                     width,
                     height,
@@ -207,15 +206,18 @@ pub async fn process_reencode(
                     ),
                     (video_options.width, video_options.height),
                 );
-                output = output
+                output
                     .set_video_codec(video_options.codec)
                     .set_video_codec_opts(vec![
                         ("crf", video_options.crf),
                         ("preset", video_options.preset),
                     ])
                     .set_video_filter(format!("scale={w}:{h}"))
-            }
+            } else {
+                output.disable_video()
+            };
 
+            to_upload.push((tags, output_path));
             Some(output)
         })
         .collect_vec();
