@@ -13,6 +13,13 @@ PUNCT_CHARS = [","]
 # (without breaking up the atoms itself)
 # TODO: make punct_bonus configurable
 def reflow_text(atoms, num_splits, search_width=3, punct_bonus=15):
+    if len(atoms) < (num_splits * search_width):
+        return [atoms], None
+
+    # Prevent excessive searching
+    if search_width**num_splits > 1000:
+        search_width = 0
+
     def atoms_text_length(atoms):
         return len("".join(a.text for a in atoms))
 
@@ -35,17 +42,22 @@ def reflow_text(atoms, num_splits, search_width=3, punct_bonus=15):
 
                 # search width determines how many canidates around the "ideal" split point we generate
 
-                # the before splits:
-                split_point_start = max(0, i - search_width)
-                split_point_stop = i
-                for split_point in range(split_point_start, split_point_stop):
-                    for sub_split in split(atoms[split_point:], num_splits - 1):
-                        yield [atoms[:split_point]] + sub_split
+                if search_width > 0:
+                    # the before splits:
+                    split_point_start = max(0, i - search_width)
+                    split_point_stop = i
+                    for split_point in range(split_point_start, split_point_stop):
+                        for sub_split in split(atoms[split_point:], num_splits - 1):
+                            yield [atoms[:split_point]] + sub_split
 
-                # the after splits:
-                split_point_start = i
-                split_point_stop = i + search_width
-                for split_point in range(split_point_start, split_point_stop):
+                    # the after splits:
+                    split_point_start = i
+                    split_point_stop = i + search_width
+                    for split_point in range(split_point_start, split_point_stop):
+                        for sub_split in split(atoms[split_point:], num_splits - 1):
+                            yield [atoms[:split_point]] + sub_split
+                else:
+                    split_point = i
                     for sub_split in split(atoms[split_point:], num_splits - 1):
                         yield [atoms[:split_point]] + sub_split
 
@@ -68,8 +80,9 @@ def reflow_text(atoms, num_splits, search_width=3, punct_bonus=15):
         for line in canidate:
             # print(f"len(line) = {len(line)}, mean_length = {mean_length}")
             error += abs(len(line) - mean_length)
-            if line.strip()[-1] in PUNCT_CHARS:
-                error -= punct_bonus
+            if len(line.strip()) > 0:
+                if line.strip()[-1] in PUNCT_CHARS:
+                    error -= punct_bonus
         # print(f"error = {error}")
 
         return error
