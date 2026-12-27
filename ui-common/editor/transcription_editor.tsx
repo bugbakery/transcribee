@@ -62,7 +62,7 @@ function ParagraphElement({ element, children, attributes }: RenderElementProps)
 
   const speakerChanged = useSlateSelector((editor) => {
     const idx = ReactEditor.findPath(editor, element)[0];
-    return idx == 0 || editor.doc.children[idx - 1].speaker != element.speaker;
+    return ((idx - 1) >= editor.doc.children.length) || idx == 0 || editor.doc.children[idx - 1].speaker != element.speaker;
   });
 
   const speakerName = useSpeakerName(element.speaker);

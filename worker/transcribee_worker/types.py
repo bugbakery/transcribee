@@ -9,6 +9,6 @@ class ProgressCallbackType(Protocol):
         *,
         progress: float,
         step: Optional[str] = "",
-        extra_data: Optional[Any] = None
+        extra_data: Optional[Any] = None,
     ):
         ...

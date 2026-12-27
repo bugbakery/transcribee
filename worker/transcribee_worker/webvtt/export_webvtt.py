@@ -16,6 +16,7 @@ from transcribee_proto.document import (
 )
 
 from .webvtt_writer import VttCue, WebVtt, escape_vtt_string
+from ..text_util import reflow_text
 
 
 def get_speaker_name(
@@ -56,8 +57,6 @@ class ExportSettings(BaseModel):
     maximum_rows: int
     min_line_length: int
 
-    pack_paragraphs: bool
-
 
 def format_speaker(name, format: VoiceFormat):
     match format:
@@ -67,64 +66,6 @@ def format_speaker(name, format: VoiceFormat):
             return name.split()[0] + ": "
         case VoiceFormat.FULL:
             return name + ": "
-
-
-# this splits a list of atoms into multiple parts
-# num_splits gives the number of splits of perform -> num_splits = 1 means one split
-# is performed and two parts are returned
-# this finds the way to split the list of atoms into parts that are as similar in length as possible
-# (without breaking up the atoms itself)
-def reflow_text(atoms, num_splits):
-    def atoms_text_length(atoms):
-        return len("".join(a.text for a in atoms))
-
-    atom_length = atoms_text_length(atoms)
-
-    target_length = int(ceil(atom_length / (num_splits + 1)))
-
-    def split(atoms, num_splits):
-        if num_splits == 0:
-            yield [atoms]
-            return
-
-        partial_split = []
-
-        for i, atom in enumerate(atoms):
-            old_split = partial_split.copy()
-
-            partial_split.append(atom)
-
-            if atoms_text_length(partial_split) >= target_length:
-                for sub_split in split(atoms[i:], num_splits - 1):
-                    yield [old_split] + sub_split
-
-                for sub_split in split(atoms[i + 1 :], num_splits - 1):
-                    yield [partial_split] + sub_split
-
-                break
-
-    splits = list(split(atoms, num_splits))
-    text_splits = []
-    for canidate in splits:
-        lines = []
-        for line in canidate:
-            lines.append("".join(a.text for a in line).strip())
-
-        text_splits.append(lines)
-
-    def score_canidate(canidate):
-        mean_length = sum(len(line) for line in canidate) / len(canidate)
-        error = 0
-        for line in canidate:
-            error += (len(line) - mean_length) ** 2
-
-        return error
-
-    scores = [score_canidate(c) for c in text_splits]
-
-    best = scores.index(min(scores))
-
-    return splits[best], text_splits[best]
 
 
 # splits multi word atoms into atoms of subwords
@@ -213,7 +154,6 @@ def generate_web_vtt(
             format=VoiceFormat.FIRST,
             placement=VoicePlacement.ON_CHANGE,
         ),
-        pack_paragraphs=True,
         min_line_length=10,
         max_line_length=42,
         maximum_rows=2,
@@ -239,7 +179,6 @@ def generate_web_vtt(
     character_limit_pack = config.maximum_rows * config.max_line_length
     character_limit_single = character_limit_pack + config.min_line_length
 
-    last_speaker = None
     pars: list[Paragraph] = []
 
     def par_len(pars):
@@ -258,39 +197,7 @@ def generate_web_vtt(
         if len(par.children) == 0:
             continue
 
-        this_par_len = len(par.text())
-        can_pack = config.pack_paragraphs and not speaker_change
-
-        # can pack and previous wanted to pack with us
-        if can_pack and len(pars) != 0:
-            fits = par_len(pars) + this_par_len < character_limit_pack
-            if fits:
-                pars.append(par)
-                continue
-
-        # here we are done packing with the previous one, flush any remaining...
-        if len(pars) != 0:
-            emit_cue(vtt, last_speaker, pars, config)
-            pars = []
-
-        # investigate the current paragraph. try packing with the next if we are below the limit
-        if this_par_len < character_limit_pack:
-            pars.append(par)
-        # if we are only slightly above the cue limit, emit this as a single paragraph
-        elif this_par_len < character_limit_single:
-            emit_cue(vtt, speaker, [par], config)
-        else:
-            # we are so far over the limit that we need to split this into multiple paragraphs
-            # we do this by reflowing it into the appropriate amount of paragraphs
-            num_splits = int(ceil(len(par.text()) / character_limit_pack))
-            split_pars, _ = reflow_text(par.children, num_splits - 1)
-            for split_par in split_pars:
-                emit_cue(
-                    vtt, speaker, [Paragraph(children=split_par, lang=par.lang)], config
-                )
-                speaker = ""
-
-        last_speaker = speaker
+        emit_cue(vtt, speaker, [par], config)
 
     return vtt
 

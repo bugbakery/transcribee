@@ -66,7 +66,7 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "**/*.py" }] # add python fi
 torch = { index = "pytorch-cpu" }
 torchaudio = { index = "pytorch-cpu" }
 transcribee-proto = { path = "../proto", editable = true }
-automerge = { index = "automerge-py" }
+automerge = { git = "https://github.com/bugbakery/automerge-py.git", rev = "7aa169859e31c264db82c413d52a694a728adc65" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

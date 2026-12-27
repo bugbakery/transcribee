@@ -146,6 +146,7 @@ async def run(args):
             TaskType.TRANSCRIBE,
             TaskType.REENCODE,
             TaskType.EXPORT,
+            TaskType.SUBTITLE_REFLOW,
         ]
     else:
         task_types = []
@@ -157,6 +158,8 @@ async def run(args):
             task_types.append(TaskType.REENCODE)
         if "export" in args.task_types:
             task_types.append(TaskType.EXPORT)
+        if "subtitle_reflow" in args.task_types:
+            task_types.append(TaskType.SUBTITLE_REFLOW)
 
     logging.info(
         f"Running worker with task types: {', '.join([t.name for t in task_types])}"

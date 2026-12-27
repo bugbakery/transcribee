@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from sqlalchemy.orm import Mapped
 from sqlmodel import JSON, Column, Field, ForeignKey, Relationship, SQLModel, Uuid
-from transcribee_proto.api import ExportTaskParameters, TaskType
+from transcribee_proto.api import ExportTaskParameters, SubtitleReflowTaskParameters, TaskType
 from transcribee_proto.api import RemoteDocument as ApiDocument
 from typing_extensions import Self
 
@@ -297,9 +297,16 @@ class ExportTask(TaskBase):
     task_parameters: ExportTaskParameters  # pyright: ignore reportIncompatibleVariableOverride
 
 
+class SubtitleReflowTask(TaskBase):
+    task_type: Literal[  # pyright: ignore reportIncompatibleVariableOverride
+        TaskType.SUBTITLE_REFLOW
+    ] = TaskType.SUBTITLE_REFLOW
+    task_parameters: SubtitleReflowTaskParameters  # pyright: ignore reportIncompatibleVariableOverride
+
+
 class UnknownTask(TaskBase):
     task_type: str  # pyright: ignore reportIncompatibleVariableOverride
     task_parameters: Dict[str, Any]
 
 
-CreateTask = SpeakerIdentificationTask | TranscribeTask | ExportTask | UnknownTask
+CreateTask = SpeakerIdentificationTask | TranscribeTask | ExportTask | SubtitleReflowTask | UnknownTask
