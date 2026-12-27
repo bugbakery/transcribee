@@ -59,7 +59,7 @@ export function ProgressPie({
 }
 
 type Task = {
-  task_type: 'IDENTIFY_SPEAKERS' | 'TRANSCRIBE' | 'REENCODE' | 'EXPORT';
+  task_type: 'IDENTIFY_SPEAKERS' | 'TRANSCRIBE' | 'REENCODE' | 'EXPORT' | 'SUBTITLE_REFLOW';
   state: 'NEW' | 'ASSIGNED' | 'COMPLETED' | 'FAILED' | 'ABORTED';
   current_attempt: { progress: number | null } | null;
 };
@@ -69,6 +69,7 @@ export function calculateTranscriptionProgress(tasks: Task[]) {
     TRANSCRIBE: 2.0,
     REENCODE: 0.1,
     EXPORT: 0,
+    SUBTITLE_REFLOW: 0,
   };
   let numerator = 0;
   let denominator = 0;
@@ -96,6 +97,8 @@ export function TranscriptionProgressIndicator({
   waitingForDownload?: boolean;
   size?: number;
 } & Partial<ComponentProps<typeof Tooltip>>) {
+  const filtered = ['EXPORT', 'SUBTITLE_REFLOW'];
+  const tasksFiltered = tasks.filter((t) => !filtered.includes(t.task_type));
   if (waitingForDownload) {
     return (
       <Tooltip
@@ -108,7 +111,7 @@ export function TranscriptionProgressIndicator({
         <FaRegClock className="text-neutral-400 shrink-0" size={size} />
       </Tooltip>
     );
-  } else if (tasks.some((t) => t.state == 'ABORTED' || t.state == 'FAILED')) {
+  } else if (tasksFiltered.some((t) => t.state == 'ABORTED' || t.state == 'FAILED')) {
     return (
       <Tooltip
         {...props}
@@ -120,7 +123,7 @@ export function TranscriptionProgressIndicator({
         <IoIosCloseCircle className="text-red-600 shrink-0" size={size} />
       </Tooltip>
     );
-  } else if (tasks.some((t) => t.task_type == 'TRANSCRIBE' && t.state == 'NEW')) {
+  } else if (tasksFiltered.some((t) => t.task_type == 'TRANSCRIBE' && t.state == 'NEW')) {
     return (
       <Tooltip
         {...props}
@@ -171,11 +174,13 @@ export function DocumentNotFinishedBanner({
     (t) => (t.task_type == 'IDENTIFY_SPEAKERS' && t.state == 'NEW') || t.state == 'ASSIGNED',
   );
   const transcriptionProgress = calculateTranscriptionProgress(tasks);
+  const filtered = ['EXPORT', 'SUBTITLE_REFLOW'];
+  const tasksFiltered = tasks.filter((t) => !filtered.includes(t.task_type));
 
   let message;
-  if (tasks.every((t) => t.state == 'COMPLETED')) {
+  if (tasksFiltered.every((t) => t.state == 'COMPLETED')) {
     return;
-  } else if (tasks.some((t) => t.state == 'ABORTED')) {
+  } else if (tasksFiltered.some((t) => t.state == 'ABORTED')) {
     message = (
       <p>
         The automatic transcription of this document was aborted. This happens when transcribee is
@@ -183,14 +188,14 @@ export function DocumentNotFinishedBanner({
         might want to delete it and start anew.
       </p>
     );
-  } else if (tasks.some((t) => t.state == 'FAILED')) {
+  } else if (tasksFiltered.some((t) => t.state == 'FAILED')) {
     message = (
       <p>
         The automatic transcription of this document failed. You can still use and edit this
         document, but you might want to delete it and start anew.
       </p>
     );
-  } else if (tasks.some((t) => t.task_type == 'TRANSCRIBE' && t.state == 'NEW')) {
+  } else if (tasksFiltered.some((t) => t.task_type == 'TRANSCRIBE' && t.state == 'NEW')) {
     message = (
       <p>
         The automatic transcription for this document is currently queued. It will start when the

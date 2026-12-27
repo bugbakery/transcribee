@@ -27,7 +27,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.sql.expression import desc
 from sqlmodel import Session, col, select
 from transcribee_proto.api import DocumentWithAccessInfo as ApiDocumentWithAccessInfo
-from transcribee_proto.api import ExportTaskParameters, RemoteDocumentMedia
+from transcribee_proto.api import ExportTaskParameters, SubtitleReflowTaskParameters, RemoteDocumentMedia
 
 from transcribee_backend.auth import (
     generate_share_token,
@@ -671,3 +671,20 @@ async def add_export_result(
     redis_task_channel: RedisTaskChannel = Depends(get_redis_task_channel),
 ) -> None:
     await redis_task_channel.put_result(task_id, result.model_dump_json())
+
+
+@document_router.get("/{document_id}/subtitle_reflow/")
+async def subtitle_reflow(
+    auth: AuthInfo = Depends(get_doc_min_readwrite_auth),
+    session: Session = Depends(get_session),
+    baseUrl: BaseUrl = Depends(get_base_url),
+):
+    reflow_task = Task(
+        task_type=TaskType.SUBTITLE_REFLOW,
+        task_parameters=SubtitleReflowTaskParameters().model_dump(),
+        document_id=auth.document.id,
+    )
+    session.add(reflow_task)
+    session.commit()
+
+    return auth.document.as_api_document(baseUrl=baseUrl)

@@ -12,6 +12,7 @@ class TaskType(str, enum.Enum):
     TRANSCRIBE = "TRANSCRIBE"
     REENCODE = "REENCODE"
     EXPORT = "EXPORT"
+    SUBTITLE_REFLOW = "SUBTITLE_REFLOW"
 
 
 class BaseDocumentMedia(BaseModel):
@@ -92,6 +93,10 @@ class ReencodeTaskParameters(BaseModel):
     output_dir: str | None = None
 
 
+class SubtitleReflowTaskParameters(BaseModel):
+    ...
+
+
 class TranscribeTask(TaskBase):
     task_type: Literal[  # pyright: ignore reportIncompatibleVariableOverride
         TaskType.TRANSCRIBE
@@ -113,7 +118,14 @@ class ExportTask(TaskBase):
     task_parameters: ExportTaskParameters
 
 
-AssignedTask = SpeakerIdentificationTask | TranscribeTask | ReencodeTask | ExportTask
+class SubtitleReflowTask(TaskBase):
+    task_type: Literal[  # pyright: ignore reportIncompatibleVariableOverride
+        TaskType.SUBTITLE_REFLOW
+    ] = TaskType.SUBTITLE_REFLOW
+    task_parameters: SubtitleReflowTaskParameters
+
+
+AssignedTask = SpeakerIdentificationTask | TranscribeTask | ReencodeTask | ExportTask | SubtitleReflowTask
 
 
 class LoginResponse(BaseModel):

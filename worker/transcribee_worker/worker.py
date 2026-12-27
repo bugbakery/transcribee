@@ -19,6 +19,7 @@ from transcribee_proto.api import (
     BaseDocumentMedia,
     ExportFormat,
     ExportTask,
+    SubtitleReflowTask,
     LocalDocumentMedia,
     ReencodeTask,
     RemoteDocumentMedia,
@@ -44,6 +45,7 @@ from transcribee_worker.webvtt.webvtt_writer import SubtitleFormat
 from transcribee_worker.whisper_transcribe import (
     transcribe_clean_async,
 )
+from transcribee_worker.reflow import subtitle_reflow as subtitle_reflow_impl
 
 
 def normalize_for_automerge(value):
@@ -192,6 +194,8 @@ class Worker:
             await self.reencode(task, progress_callback)
         elif task.task_type == TaskType.EXPORT:
             await self.export(task, progress_callback)
+        elif task.task_type == TaskType.SUBTITLE_REFLOW:
+            await self.subtitle_reflow(task, progress_callback)
         else:
             raise ValueError(f"Invalid task type: '{task.task_type}'")
 
@@ -244,6 +248,13 @@ class Worker:
                 await identify_speakers(
                     task.task_parameters.number_of_speakers, audio, d, progress_callback
                 )
+
+    async def subtitle_reflow(
+        self, task: SubtitleReflowTask, progress_callback: ProgressCallbackType
+    ):
+        async with self.api_client.document(task.document.id) as doc:
+            async with doc.transaction("") as d:
+                subtitle_reflow_impl(d)
 
     def generate_waveform_file(self, audio_path: Path, output_path: Path):
         chunk_size = 128
