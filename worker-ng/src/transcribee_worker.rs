@@ -146,7 +146,7 @@ pub async fn process_task(
     doc.transact(|doc| {
         doc.put(automerge::ROOT, "version", 1)?;
         doc.put_object(automerge::ROOT, "children", automerge::ObjType::List)?;
-        doc.put_object(automerge::ROOT, "speaker_names", automerge::ObjType::List)?;
+        doc.put_object(automerge::ROOT, "speaker_names", automerge::ObjType::Map)?;
         Ok(())
     })
     .unwrap();
