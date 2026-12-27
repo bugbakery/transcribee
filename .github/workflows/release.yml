@@ -235,10 +235,10 @@ jobs:
       - build-worker-bundles
       - push-docker-backend
       - push-docker-worker
-      - build-desktop-macos
       # TODO: fix
+      # - build-desktop-macos
       # - build-desktop-windows
-      - build-desktop-linux
+      # - build-desktop-linux
     runs-on: ubuntu-latest
     env:
       FILES_TO_UPLOAD: |
