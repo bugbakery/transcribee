@@ -444,7 +444,7 @@ impl<'w> WhisperTranscriptionSession<'w> {
             let chunk = &self.chunks[chunk_idx];
             let samples = self.audio_reader.get(
                 (chunk.start * self.audio_reader.sample_rate()) as usize
-                    ..(chunk.end * self.audio_reader.sample_rate()) as usize,
+                    ..((chunk.end * self.audio_reader.sample_rate()) as usize).min(self.audio_reader.len()),
             )?;
             let start = Instant::now();
             let mel = compute_mel(samples.to_vec())?;
