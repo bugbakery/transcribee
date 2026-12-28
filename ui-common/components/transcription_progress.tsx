@@ -149,7 +149,7 @@ export function TranscriptionProgressIndicator({
         fallbackPlacements={['bottom', 'top']}
         tooltipText={
           transcriptionProgress == 1
-            ? `transcription done`
+            ? `automatic transcription done`
             : `transcription ${(transcriptionProgress * 100).toFixed(0)}%`
         }
         className={clsx('ml-2 tabular-nums', className)}
