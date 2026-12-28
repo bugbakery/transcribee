@@ -39,6 +39,7 @@ class ReflowSettings(BaseModel):
     min_line_length: int
 
     pack_paragraphs: bool
+    max_pack_gap: float
 
     # maximum len, if we would have to split a into multiple lines
     @property
@@ -118,7 +119,8 @@ def subtitle_reflow(tx) -> automerge.Document:
     # reset children of the document. We will incrementally append them all again.
     tx.children = []
     config = ReflowSettings(
-        pack_paragraphs=True, min_line_length=10, max_line_length=42, maximum_rows=2
+        pack_paragraphs=True, min_line_length=10, max_line_length=42, maximum_rows=2,
+        max_pack_gap = 1
     )
 
     assert doc.speaker_names is not None
@@ -144,6 +146,10 @@ def subtitle_reflow(tx) -> automerge.Document:
 
         this_par_len = len(par.text())
         can_pack = config.pack_paragraphs and not speaker_change
+        if can_pack and len(pars) != 0:
+            if (par.start() - pars[-1].end()) > config.max_pack_gap:
+                print("found large gap, not packing")
+                can_pack = False
 
         # can pack and previous wanted to pack with us
         if can_pack and len(pars) != 0:
@@ -190,7 +196,7 @@ if __name__ == "__main__":
         doc = EditorDocument.model_validate(automerge.dump(automerge_doc))
         assert doc.speaker_names is not None
         for par in doc.children:
-            print(get_speaker_name(par.speaker, doc.speaker_names), ":", par.text())
+            print(get_speaker_name(par.speaker, doc.speaker_names), ":", f"{par.start():6.2f}", "--", f"{par.end():6.2f}", ":", par.text())
 
     print("before:")
     dump_doc(automerge_doc)
