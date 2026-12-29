@@ -15,7 +15,7 @@ import {
   useGetDocumentTasks,
 } from '../api/document';
 import { TbFileExport, TbShare3 } from 'react-icons/tb';
-import { Suspense, lazy, useState, useCallback, ComponentProps } from 'react';
+import { Suspense, lazy, useState, useCallback, ComponentProps, useEffect } from 'react';
 import { useDebugMode } from 'transcribee-ui-common/utils/debug_mode';
 import { useAutomergeWebsocketEditor } from '../components/automerge_websocket_editor';
 import { showModal } from 'transcribee-ui-common/components/modal';
@@ -30,6 +30,7 @@ import { PlayerBar } from 'transcribee-ui-common/editor/player';
 import { minutesInMs } from 'transcribee-ui-common/utils/duration_in_ms';
 import { Editor } from 'slate';
 import { useEvent } from 'transcribee-ui-common/utils/use_event';
+import { getRelativeTimeString } from 'transcribee-ui-common/utils/display_relative_time';
 import {
   DocumentNotFinishedBanner,
   TranscriptionProgressIndicator,
@@ -136,7 +137,7 @@ export function DocumentPage({
 
   const url = getDocumentWsUrl(documentId);
 
-  const [editor, initialValue] = useAutomergeWebsocketEditor(url, {
+  const [editor, initialValue, isConnected, lastSentTime] = useAutomergeWebsocketEditor(url, {
     onInitialSyncComplete: () => {
       if (!editor) return;
 
@@ -166,7 +167,7 @@ export function DocumentPage({
         <title>{data?.name}</title>
       </Helmet>
       <div className="max-w-screen-xl w-full p-6 pb-0 -mb-6 mx-auto">
-        <TopBar className="!items-start z-40">
+        <TopBar className="z-40">
           <TopBarPart
             className={
               isLoggedIn ? 'sticky left-4 -ml-12 mr-10 !items-start grow basis-0 min-w-0' : ''
@@ -196,6 +197,7 @@ export function DocumentPage({
               <TopBarTitle className="inline-block">{data?.name}</TopBarTitle>
             )}
           </TopBarPart>
+          <SaveIndicator isConnected={isConnected} lastSentTime={lastSentTime} />
           <TopBarPart>
             {data?.has_full_access && (
               <IconButton
@@ -299,4 +301,29 @@ function PlayerBarAutoMediaFiles({
       />
     );
   }
+}
+
+function SaveIndicator({
+  isConnected,
+  lastSentTime,
+}: {
+  isConnected: boolean;
+  lastSentTime: Date;
+}) {
+  const [currentTime, setCurrentTime] = useState(new Date());
+
+  useEffect(() => {
+    const interval = setInterval(() => setCurrentTime(new Date()), 100);
+    return () => clearInterval(interval);
+  }, []);
+
+  return isConnected ? (
+    <TopBarPart className="mx-8 text-sm text-gray-500 dark:text-gray-400">
+      all edits saved
+    </TopBarPart>
+  ) : (
+    <TopBarPart className="mx-8 text-sm text-red-700 dark:text-red-400 tabular-nums">
+      disconnected (saved edit from {getRelativeTimeString(currentTime, lastSentTime)})
+    </TopBarPart>
+  );
 }

@@ -7,6 +7,7 @@ import { withAutomergeDoc } from 'slate-automerge-doc';
 import { next as Automerge, Change } from '@automerge/automerge';
 import ReconnectingWebSocket from 'reconnecting-websocket';
 import { useDebugMode } from 'transcribee-ui-common/utils/debug_mode';
+import { sleep } from 'transcribee-ui-common/utils/sleep';
 import { Document, Paragraph } from 'transcribee-ui-common/editor/types';
 import { migrateDocument } from 'transcribee-ui-common/editor/migrate_document';
 
@@ -19,7 +20,7 @@ enum MessageSyncType {
 export function useAutomergeWebsocketEditor(
   url: string,
   { onInitialSyncComplete }: { onInitialSyncComplete: (editor?: Editor) => void },
-): [Editor?, Paragraph[]?] {
+): [Editor | undefined, Paragraph[] | undefined, boolean, Date] {
   const debug = useDebugMode();
   const sentChanges = useRef<Set<string>>(new Set());
   const [editorAndInitialValue, setEditorAndInitialValue] = useState<null | {
@@ -31,6 +32,19 @@ export function useAutomergeWebsocketEditor(
     editorRef.current = editorAndInitialValue?.editor;
   const wsRef = useRef<ReconnectingWebSocket | null>(null);
 
+  const updateSentTimeWhenSent = () => {
+    (async () => {
+      while (true) {
+        if (!wsRef.current) return;
+        if (wsRef.current.readyState !== ReconnectingWebSocket.OPEN) return;
+
+        if (wsRef.current.bufferedAmount === 0) return setlastSentTime(new Date());
+
+        await sleep();
+      }
+    })();
+  };
+
   function sendDocChange(newDoc: Document) {
     const lastChange = Automerge.getLastLocalChange(newDoc);
     if (lastChange && wsRef.current) {
@@ -38,11 +52,16 @@ export function useAutomergeWebsocketEditor(
       if (!sentChanges.current.has(decoded.hash)) {
         wsRef.current.send(lastChange);
         sentChanges.current.add(decoded.hash);
+
+        updateSentTimeWhenSent();
       }
     }
   }
 
   const [_, navigate] = useLocation();
+
+  const [isConnected, setIsConnected] = useState(false);
+  const [lastSentTime, setlastSentTime] = useState(new Date(0));
 
   useEffect(() => {
     const ws = new ReconnectingWebSocket(url, [], { debug });
@@ -127,11 +146,23 @@ export function useAutomergeWebsocketEditor(
 
     wsRef.current = ws;
 
+    ws.addEventListener('open', () => {
+      setIsConnected(true);
+      updateSentTimeWhenSent();
+    });
+
+    ws.addEventListener('close', () => setIsConnected(false));
+
     return () => {
       wsRef.current = null;
       ws.close();
     };
   }, [url, setEditorAndInitialValue]);
 
-  return [editorAndInitialValue?.editor, editorAndInitialValue?.initialValue];
+  return [
+    editorAndInitialValue?.editor,
+    editorAndInitialValue?.initialValue,
+    isConnected,
+    lastSentTime,
+  ];
 }
