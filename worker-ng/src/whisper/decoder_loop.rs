@@ -1360,6 +1360,10 @@ impl<'w> WhisperTranscriptionSession<'w> {
                             "{} (score: {score}; token_prob: {token_prob}; naive_token_time: {naive_token_time}) -> finished",
                             self.whisper.tokenizer.decode(next_sequence_data.all_tokens()),
                         );
+                        // peel one token, so it bekomes the eot token. We
+                        // need one for outboxing, and we did not generate one, so we have no
+                        // choice but to take the last generated token.
+                        let next_sequence_data = next_sequence_data.with_decoded_peeled(1, 0.0);
                         finished.push(next_sequence_data);
                     } else if finished.is_empty() {
                         // we cannot prune all
