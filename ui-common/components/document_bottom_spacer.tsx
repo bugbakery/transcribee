@@ -28,5 +28,5 @@ export function DocumentBottomSpacer({ mediaPlayer }: { mediaPlayer: MediaPlayer
     };
   }, [calcSize, mediaPlayer]);
 
-  return <div style={{ height: height + 'px' }} />;
+  return <div style={{ minHeight: height + 'px' }} />;
 }
