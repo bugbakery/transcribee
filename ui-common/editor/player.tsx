@@ -114,6 +114,64 @@ export function PlayerBar({
   const [currentElementStartTime, setCurrentElementStartTime] = useState(0.0);
 
   useEffect(() => {
+    console.log('ctte', currentElementStartTime);
+
+    const currentElement = document.getElementsByClassName(
+      startTimeToClassName(currentElementStartTime),
+    )[0];
+
+    if (!currentElement)
+      return console.warn(
+        'Found no current element for start timestamp',
+        currentElementStartTime,
+        'when trying to focus word after seek',
+      );
+
+    const currentElementRange = document.createRange();
+    currentElementRange.setStartBefore(currentElement);
+    currentElementRange.setEndAfter(currentElement);
+
+    const selection = window.getSelection();
+
+    if (selection === null)
+      return console.info(
+        'Could not focus word after seek because selection is null, possibly outside of our frame',
+      );
+
+    // If selection.rangeCount is 0, we will update an empty selection,
+    // if it is >1 there's some weird multi-select stuff going on (can that happen?)
+    if (selection.rangeCount === 1) {
+      const currentSelectionRange = selection.getRangeAt(0);
+
+      // The current selection actually contains text (and isn't just a cursor)
+      if (!currentSelectionRange.collapsed) return;
+
+      console.log(
+        'compared point:',
+        currentElementRange.comparePoint(
+          currentSelectionRange.startContainer,
+          currentSelectionRange.startOffset,
+        ),
+      );
+
+      // The current selection is empty/"collapsed" (i.e. a cursor) and is within the current element
+      if (
+        currentElementRange.comparePoint(
+          currentSelectionRange.startContainer,
+          currentSelectionRange.startOffset,
+        ) === 0
+      )
+        return;
+    }
+
+    currentElementRange.collapse(false);
+
+    // Finally change cursor position
+    selection.removeAllRanges();
+    selection.addRange(currentElementRange);
+  }, [currentElementStartTime]);
+
+  useEffect(() => {
     const update = () => {
       const time = mediaPlayer.playtime || 0;
       let startTimeOfElement = 0;
