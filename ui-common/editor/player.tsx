@@ -114,8 +114,6 @@ export function PlayerBar({
   const [currentElementStartTime, setCurrentElementStartTime] = useState(0.0);
 
   useEffect(() => {
-    console.log('ctte', currentElementStartTime);
-
     const currentElement = document.getElementsByClassName(
       startTimeToClassName(currentElementStartTime),
     )[0];
@@ -145,14 +143,6 @@ export function PlayerBar({
 
       // The current selection actually contains text (and isn't just a cursor)
       if (!currentSelectionRange.collapsed) return;
-
-      console.log(
-        'compared point:',
-        currentElementRange.comparePoint(
-          currentSelectionRange.startContainer,
-          currentSelectionRange.startOffset,
-        ),
-      );
 
       // The current selection is empty/"collapsed" (i.e. a cursor) and is within the current element
       if (
