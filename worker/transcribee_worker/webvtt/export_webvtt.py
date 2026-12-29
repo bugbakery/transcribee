@@ -106,8 +106,8 @@ def emit_cue(vtt, speaker_prefix: str | None, pars: list[Paragraph], config):
     if len(atoms) == 0:
         return
 
-    start = min(atom.start for atom in atoms)
-    end = max(atom.end for atom in atoms)
+    start = atoms[0].start
+    end = atoms[-1].end
     if end <= start:
         end = start + 0.02
 
