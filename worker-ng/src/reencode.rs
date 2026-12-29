@@ -202,10 +202,15 @@ pub async fn process_reencode(
                 else {
                     unreachable!()
                 };
+                let new_height = if (sample_aspect_ratio.den == 0) || (sample_aspect_ratio.num == 0) {
+                    height
+                } else {
+                    height * sample_aspect_ratio.den / sample_aspect_ratio.num
+                };
                 let (w, h) = calculate_new_dimensions(
                     (
                         width as u32,
-                        (height * sample_aspect_ratio.den / sample_aspect_ratio.num) as u32,
+                        new_height as u32,
                     ),
                     (video_options.width, video_options.height),
                 );
