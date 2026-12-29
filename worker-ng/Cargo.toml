@@ -60,7 +60,7 @@ burn-tensor = { version = "0.22.0", default-features = false, optional = true, f
 ] }
 
 [target.'cfg( target_os = "linux" )'.dependencies]
-ffmpeg-sys-next = { version = "*", features = ["build", "static"] }
+ffmpeg-sys-next = { version = "*", features = ["build", "static", "build-lib-mp3lame", "build-lib-x264", "build-license-gpl"] }
 
 [profile.dev.package."*"]
 # Set the default for dependencies in Development mode.
