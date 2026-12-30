@@ -173,9 +173,10 @@ pub async fn process_reencode(
                 // never reencode audio to video
                 return None;
             }
-            if profile.video.is_some() &&  matches!(video_info, Some(StreamInfo::Video { nb_frames: 0, .. })) {
-                return None;
-            }
+            // TODO: this does not work, it breaks vp9 and av1 voc products, but it used to be used to skip thumbnail only videos
+            // if profile.video.is_some() &&  matches!(video_info, Some(StreamInfo::Video { nb_frames: 0, .. })) {
+            //     return None;
+            // }
 
             let mut tags = vec![format!("profile:{profile_name}")];
             if profile.video.is_some() {
