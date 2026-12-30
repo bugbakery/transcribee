@@ -114,27 +114,16 @@ export function PlayerBar({
   const [currentElementStartTime, setCurrentElementStartTime] = useState(0.0);
 
   useEffect(() => {
-    const currentElement = document.getElementsByClassName(
-      startTimeToClassName(currentElementStartTime),
-    )[0];
-
-    if (!currentElement)
-      return console.warn(
-        'Found no current element for start timestamp',
-        currentElementStartTime,
-        'when trying to focus word after seek',
-      );
-
-    const currentElementRange = document.createRange();
-    currentElementRange.setStartBefore(currentElement);
-    currentElementRange.setEndAfter(currentElement);
-
     const selection = window.getSelection();
 
     if (selection === null)
       return console.info(
         'Could not focus word after seek because selection is null, possibly outside of our frame',
       );
+
+    const elementsAtTime = document.getElementsByClassName(
+      startTimeToClassName(currentElementStartTime),
+    );
 
     // If selection.rangeCount is 0, we will update an empty selection,
     // if it is >1 there's some weird multi-select stuff going on (can that happen?)
@@ -144,17 +133,34 @@ export function PlayerBar({
       // The current selection actually contains text (and isn't just a cursor)
       if (!currentSelectionRange.collapsed) return;
 
-      // The current selection is empty/"collapsed" (i.e. a cursor) and is within the current element
-      if (
-        currentElementRange.comparePoint(
-          currentSelectionRange.startContainer,
-          currentSelectionRange.startOffset,
-        ) === 0
-      )
-        return;
+      // The current selection is empty/"collapsed" (i.e. a cursor) and is within any of the plausible current elements
+      for (const plausibleCurrentElement of elementsAtTime) {
+        const plausibleElementRange = document.createRange();
+        plausibleElementRange.setStartBefore(plausibleCurrentElement);
+        plausibleElementRange.setEndAfter(plausibleCurrentElement);
+
+        if (
+          plausibleElementRange.comparePoint(
+            currentSelectionRange.startContainer,
+            currentSelectionRange.startOffset,
+          ) === 0
+        )
+          return;
+      }
     }
 
-    currentElementRange.collapse(false);
+    const currentElement = elementsAtTime[elementsAtTime.length - 1];
+
+    if (!currentElement)
+      return console.warn(
+        'Found no current element for start timestamp',
+        currentElementStartTime,
+        'when trying to focus word after seek',
+      );
+
+    const currentElementRange = document.createRange();
+    currentElementRange.setStartAfter(currentElement);
+    currentElementRange.setEndAfter(currentElement);
 
     // Finally change cursor position
     selection.removeAllRanges();
